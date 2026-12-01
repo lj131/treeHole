@@ -29,14 +29,20 @@ client = OpenAI(
 # 可选集合
 # ============================================================
 
-ALL_COLLECTIONS = [
-    "profile",
-    "relationship",
-    "story",
-    "events",
-    "long_memory",
-    "chat_summary",
-]
+#: 全部集合的**权威名单**在 `memory_rag.COLLECTION_TYPES` —— 这里不再重复一份，
+#: 避免"改了一边忘了另一边"（曾经 `ALL_COLLECTIONS` 与 `COLLECTION_TYPES` 各写一遍）。
+
+#: **可检索集合** —— 必须与 `memory_rag.RETRIEVAL_COLLECTIONS` 完全一致
+#: （`tests/test_rag_relevance.py::test_retrieval_sets_stay_in_sync` 会校验，
+#: 不在这里 import 是为了避免把 chromadb 拖进 recall_agent 的导入期）。
+#:
+#: 2026-12-01：原来这里（和下面的 FALLBACK）把 profile/relationship/story 也算进去，
+#: 但这三个集合的内容**已经在 system prompt 里结构化注入了**
+#: （画像 / 关系等级+好感度 / 当前剧情阶段），检索回来只是复述；
+#: `story` 甚至会把**还没发生的阶段**捞进来造成剧透。
+#: `retrieve_memories` 内部也会和白名单取交集，所以这里选错也不会漏进 prompt ——
+#: 但选错了会白花一次向量检索，所以两边保持同一份来源。
+RETRIEVABLE_COLLECTIONS = ["long_memory", "events", "chat_summary"]
 
 # 异常时的默认回退集合
 #: recall 缓存未命中时的兜底集合（不阻塞首 token，LLM 判断放后台 warm）。
@@ -45,9 +51,7 @@ ALL_COLLECTIONS = [
 #: （「你喜欢喝美式」「你讨厌开会」），几乎所有对话都可能用到。
 #: 漏掉它的后果是：`peek_cached_scope` 的 key 含 `user_input`，**不同问题永远 miss**，
 #: 于是每个新问题都走兜底 —— 而兜底里没有 long_memory → **永远召不到用户事实**。
-#: 这不是只影响 E3 记忆回响，而是召回质量本身的缺陷（首轮就用不上用户画像）。
-#: 增量成本只是多一次向量检索（几毫秒），对首 token 预算可以忽略。
-FALLBACK_COLLECTIONS = ["profile", "long_memory", "relationship", "story"]
+FALLBACK_COLLECTIONS = list(RETRIEVABLE_COLLECTIONS)
 
 # ============================================================
 # 智能跳过：简单消息不调用 LLM
@@ -186,7 +190,7 @@ def detect_memory_scope(
     if result and "collections" in result:
         collections = [
             c for c in result["collections"]
-            if c in ALL_COLLECTIONS
+            if c in RETRIEVABLE_COLLECTIONS
         ]
         if collections:
             # 写入缓存
@@ -208,7 +212,7 @@ def detect_memory_scope(
 def _call_llm(user_input: str) -> dict | None:
     """调用 DeepSeek 判断需要检索的集合"""
 
-    collection_list = "\n".join(f"- {c}" for c in ALL_COLLECTIONS)
+    collection_list = "\n".join(f"- {c}" for c in RETRIEVABLE_COLLECTIONS)
 
     prompt = f"""你是记忆检索规划器。
 
@@ -219,10 +223,7 @@ def _call_llm(user_input: str) -> dict | None:
 {collection_list}
 
 集合说明：
-- profile: 用户个人信息（姓名、城市、职业、情绪等）
-- relationship: 角色与用户的关系状态（好感度、关系等级、关系变化原因）
-- story: 剧情记录（对话中发生的故事情节、过去经历）
-- events: 事件记录（特定时间发生的事情，如考试、运动会、约会等）
+- events: 事件记录（特定时间发生的事情，如考试、运动会、约会，以及关系变化）
 - long_memory: 长期记忆（用户说过的事实，如爱好、经历、偏好）
 - chat_summary: 聊天摘要（历史对话的摘要总结）
 
@@ -233,15 +234,13 @@ def _call_llm(user_input: str) -> dict | None:
 
 规则：
 1. 只返回真正相关的集合，不要全部返回
-2. 如果用户询问个人信息/身份 → profile
-3. 如果用户询问关系/感情 → relationship
-4. 如果用户提及过去发生的事/剧情 → story
-5. 如果用户询问特定时间的事/活动 → events
-6. 如果用户询问偏好/习惯/事实 → long_memory
-7. 如果用户要求回顾对话历史 → chat_summary
-8. 普通闲聊可能只需要 story + long_memory
-9. 最少返回 2 个，最多返回 4 个集合
-10. 只返回 JSON，不要任何其他内容"""
+2. 如果用户提及过去发生的事/共同经历 → events
+3. 如果用户询问特定时间的事/活动 → events
+4. 如果用户询问偏好/习惯/事实 → long_memory
+5. 如果用户要求回顾对话历史 → chat_summary
+6. 普通闲聊可能只需要 long_memory
+7. 最少返回 1 个，最多返回 3 个集合
+8. 只返回 JSON，不要任何其他内容"""
 
     response = client.chat.completions.create(
         model="deepseek-chat",

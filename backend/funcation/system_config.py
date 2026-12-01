@@ -152,6 +152,24 @@ FIELDS: List[ConfigField] = [
         "BAAI/bge-small-zh-v1.5", env="EMBEDDING_MODEL",
         restart_required=True,
     ),
+
+    # ---- 记忆检索（RAG）----
+    # 两项都**运行时读取**（`memory_rag.max_distance()` / `fair_floor()` 每次调用现读），
+    # 改完下一轮聊天就生效，不用重启。
+    ConfigField(
+        "rag.max_distance", "记忆相关性门槛", "记忆检索（RAG）", "float",
+        _const_default("memory_rag", "RAG_MAX_DISTANCE_DEFAULT", 1.25),
+        env="RAG_MAX_DISTANCE", minimum=0.3, maximum=3.0, step=0.01,
+        hint="Chroma 返回的是距离，越小越相关。超过这个值的记忆不进 prompt。"
+             "调高＝召回更多但更吵；调低＝更严，可能一时想不起你说过的事。",
+    ),
+    ConfigField(
+        "rag.fair_floor", "每集合保底条数", "记忆检索（RAG）", "int",
+        _const_default("memory_rag", "FAIR_MIN_PER_COLLECTION", 2),
+        env="RAG_FAIR_FLOOR", minimum=0, maximum=5,
+        hint="只对长期记忆/事件/聊天摘要生效（画像、关系、剧情已在 prompt 里，不占保底）。"
+             "填 0 表示不保底，完全按相关性排。",
+    ),
 ]
 
 _FIELD_BY_KEY = {f.key: f for f in FIELDS}

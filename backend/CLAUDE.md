@@ -145,7 +145,33 @@ Embeddings use **FastEmbed** (BGE-small-zh-v1.5, local ONNX, free) by default. P
 
 RAG retrieval flow: `recall_agent.detect_memory_scope()` (DeepSeek) determines which collections to query → `memory_rag.retrieve_memories()` performs semantic search → results are injected into the system prompt.
 
-**流式优化**: `/chat/stream` 使用 `recall_agent.peek_cached_scope()` 先查缓存，未命中时后台 fire-and-forget 调用 `detect_memory_scope()` 写缓存，本次用 `FALLBACK_COLLECTIONS = [profile, relationship, story]`。避免阻塞首 token。
+**流式优化**: `/chat/stream` 使用 `recall_agent.peek_cached_scope()` 先查缓存，未命中时后台 fire-and-forget 调用 `detect_memory_scope()` 写缓存，本次用 `FALLBACK_COLLECTIONS`（= `RETRIEVABLE_COLLECTIONS`）。避免阻塞首 token。
+
+#### ⚠️ 只有 3 个集合参与检索（2026-12-01）
+
+`profile` / `relationship` / `story` **不进检索范围**（`_STRUCTURED_COLLECTIONS`）：
+
+| 集合 | 为什么不检索 |
+|---|---|
+| `profile` | `prompt.build_profile_summary()` 已经渲染姓名/城市/职业/情绪 |
+| `relationship` | prompt 已有「关系等级 + 好感度 + 最近变化原因」 |
+| `story` | prompt 已有当前阶段；**其余阶段是剧透** —— 实测在阶段 1 时会把阶段 4/5/6 的原文捞进 prompt |
+
+`RETRIEVAL_COLLECTIONS = ["long_memory", "events", "chat_summary"]`（与
+`recall_agent.RETRIEVABLE_COLLECTIONS` 必须一致，`tests/test_rag_relevance.py` 校验）。
+`retrieve_memories` 内部会和这份白名单**取交集**，所以调用方传错也漏不进 prompt。
+
+两道门（都可运行时配置，改完下一轮生效）：
+
+- `rag.max_distance`（默认 `1.25`）：Chroma 返回的是**距离**，超门槛直接丢弃。
+  实测分布：相关命中 1.00~1.20，不相关（城市未知/关系摘要/无关阶段）1.30~1.43。
+- `rag.fair_floor`（默认 `2`）：每集合保底条数，**只对语义集合生效**；
+  填 0 = 完全按相关性排。
+
+踩过的坑：`FAIR_MIN_PER_COLLECTION=2` 会保证**每个**集合都进 prompt，
+于是 `[profile] 用户城市：未知`（距离 1.4277，全场最差）每轮都在里面；
+再加上 `recall_agent.FALLBACK_COLLECTIONS` 原本是 `[profile, long_memory, relationship, story]`，
+4 个里 3 个是结构化集合 —— 这才是「她忽然提一件八竿子打不着的事」的主因。
 
 #### ⚠️ 真源划分：向量库是**索引**，不是存储（2026-10-14 修）
 

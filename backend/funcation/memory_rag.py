@@ -78,6 +78,65 @@ COLLECTION_WEIGHTS = {
 #: 见 `fair_top_k()`。
 FAIR_MIN_PER_COLLECTION = 2
 
+#: **已经有结构化注入**的集合 —— 它们当前的取值本来就写在 system prompt 里：
+#:   profile      → `prompt.build_profile_summary()`（姓名/城市/职业/情绪）
+#:   relationship → `prompt` 的关系等级 + 好感度 + 最近变化原因
+#:   story        → `prompt` 的当前剧情阶段 / 支线当前阶段
+#:
+#: 所以这三个集合**不参与语义检索**：
+#:   ① 复述：检索回来的是 prompt 里已经有的同一份内容（纯噪音）；
+#:   ② 剧透：`story` 有 32 条文档，全是各阶段原文。检索"明天有什么安排"时
+#:      会把**还没发生的阶段**捞进 prompt —— 角色会说出她还不该知道的事。
+#:
+#: 2026-12-01 实测（u1 × linwan，4 条 query）：
+#:   `[profile] 用户城市：未知` 距离 1.4277 —— 全场最差，却因为"每集合保底 2 条"
+#:   每轮都进 prompt；`profile` 集合 4 条文档全是「姓名/城市/职业：未知」这种占位符。
+_STRUCTURED_COLLECTIONS = frozenset({"profile", "relationship", "story"})
+
+#: **真正值得语义检索的集合**（默认检索范围 + 保底白名单）。
+#: 这三个的内容 prompt 里没有别的来源，漏了就真没了。
+#:
+#: ⚠️ 2026-12-01 之前的 `recall_agent.FALLBACK_COLLECTIONS` 是
+#: `["profile", "long_memory", "relationship", "story"]` —— 4 个里 3 个是结构化集合，
+#: 唯一有用的 long_memory 还要和它们抢保底席位。那是"她忽然提无关的事"的主因。
+RETRIEVAL_COLLECTIONS = ["long_memory", "events", "chat_summary"]
+
+#: 保底只给语义记忆类（见 `fair_top_k`）。
+_FAIR_FLOOR_COLLECTIONS = frozenset(RETRIEVAL_COLLECTIONS)
+
+#: 相关性门槛默认值。Chroma 返回的是**距离**（越小越相关）。
+#:
+#: 2026-12-01 实测分布（bge-small-zh，1 号用户 × 3 个角色）：
+#:   真正命中的 1.00 ~ 1.20；不相关（城市未知 / 关系摘要 / 无关阶段）1.30 ~ 1.43。
+#: 取 1.25 作为分界。**宁可她想不起来，也不要忽然提一件八竿子打不着的事。**
+#:
+#: 可在设置页调（`rag.max_distance`）；运行时读取，不需要重启。
+RAG_MAX_DISTANCE_DEFAULT = 1.25
+
+
+def max_distance() -> float:
+    """当前生效的相关性门槛（距离上限）。
+
+    **每次调用都读配置**，不是模块导入期取一次 —— 否则改完要重启，
+    "可配置"就是假的（`voice_service.env_defaults()` 死代码踩过这个坑）。
+    """
+    from funcation import system_config
+
+    try:
+        return float(system_config.get("rag.max_distance"))
+    except (Exception, SystemExit):  # noqa: BLE001 - 配置读不到就退回常量
+        return RAG_MAX_DISTANCE_DEFAULT
+
+
+def fair_floor() -> int:
+    """当前生效的每集合保底条数（0 = 不保底）。同上，运行时读配置。"""
+    from funcation import system_config
+
+    try:
+        return int(system_config.get("rag.fair_floor"))
+    except (Exception, SystemExit):  # noqa: BLE001
+        return FAIR_MIN_PER_COLLECTION
+
 #: **文档带 `world_id` 元数据的集合** —— 只有它们能按世界过滤。
 #:
 #: ⚠️ 2026-10-17 修：`long_memory` / `events` / `chat_summary` 的文档
@@ -713,7 +772,7 @@ def _retrieve_single(
             include=["documents", "metadatas", "distances"],
         )
     except Exception as e:
-        print(f"[memory_rag] 检索 {collection_type} 失败: {e}")
+        logger.warning("[memory_rag] 检索 %s 失败: %s", collection_type, e)
         return []
 
     if not results["ids"] or not results["ids"][0]:
@@ -751,8 +810,9 @@ def fair_top_k(
     *,
     top_k: int,
     min_per_collection: int = 2,
+    floor_collections: frozenset[str] | None = None,
 ) -> list[dict]:
-    """跨集合合并结果后取 top_k，但**保证每个集合有最低代表数**。
+    """跨集合合并结果后取 top_k，但**保证指定集合有最低代表数**。
 
     为什么要它：原来是 `all_items.sort(...)[:top_k]`，**文档多的集合会垄断席位**。
     实测：`story` 有 10+ 条文档，当 query 关键词和它重合时（如问"校庆筹备委员会"），
@@ -767,17 +827,28 @@ def fair_top_k(
     而调用方（prompt 构建）期望"返回的就是相关性顺序"。
 
     `min_per_collection` 会按集合数收敛：top_k 太小时不至于全被保底占满。
+
+    `floor_collections`（2026-12-01 新增）：**只给这些集合保底**，其余集合
+    （`profile` / `relationship` / `story` —— 已在 prompt 里结构化注入）必须靠
+    分数自己挤进 top_k，不占保底名额。传 None 表示所有集合都可保底（旧行为）。
     """
     if top_k <= 0 or not items:
         return []
 
-    collection_count = len({it.get("collection", "") for it in items}) or 1
-    # 保底太多会让 top_k 全被保底占满 → 按集合数收敛（至少 1）
-    floor = max(1, min(min_per_collection, top_k // collection_count or 1))
-
     def score_of(it: dict):
         s = it.get("score")
         return s if isinstance(s, (int, float)) else float("inf")
+
+    # 保底名额的收敛只按"有资格保底"的集合算 —— 否则
+    # 6 个集合里有 3 个不参与，分母虚高会把 floor 压到 1。
+    floor_candidates = (
+        items
+        if floor_collections is None
+        else [it for it in items if it.get("collection", "") in floor_collections]
+    )
+    collection_count = len({it.get("collection", "") for it in floor_candidates}) or 1
+    # 保底太多会让 top_k 全被保底占满 → 按集合数收敛（至少 1）
+    floor = max(1, min(min_per_collection, top_k // collection_count or 1))
 
     ordered = sorted(items, key=score_of)
 
@@ -785,11 +856,13 @@ def fair_top_k(
     picked_ids: set[int] = set()
     per_collection: dict[str, int] = {}
 
-    # 第一轮：保底
+    # 第一轮：保底（只给有资格的集合）
     for it in ordered:
         if len(picked) >= top_k:
             break
         coll = it.get("collection", "")
+        if floor_collections is not None and coll not in floor_collections:
+            continue
         if per_collection.get(coll, 0) < floor:
             picked.append(it)
             picked_ids.add(id(it))
@@ -820,10 +893,23 @@ def retrieve_memories(
     """跨指定集合检索，合并后返回 top_k 结果。
 
     **集合间公平**：见 `fair_top_k` —— 文档多的集合不垄断席位，
-    每个保底 `FAIR_MIN_PER_COLLECTION` 条。否则用户说过的事实可能永远召不到。
+    每个**语义记忆类**集合保底 `FAIR_MIN_PER_COLLECTION` 条。
+
+    **只检索 `RETRIEVAL_COLLECTIONS`**：`profile` / `relationship` / `story`
+    已在 prompt 里结构化注入，检索它们只会复述或剧透（见常量注释）。
+    调用方传进来的集合会先和这份白名单取交集，**传错也不会漏进 prompt**。
+
+    **相关性门槛**：距离超过 `max_distance()` 的条目直接丢弃 ——
+    宁可"她想不起来"，也不要忽然提一件不相关的事。门槛与保底条数都走
+    `system_config`（`rag.max_distance` / `rag.fair_floor`），运行时生效。
     """
     if collections is None:
-        collections = COLLECTION_TYPES
+        collections = RETRIEVAL_COLLECTIONS
+    else:
+        collections = [c for c in collections if c in RETRIEVAL_COLLECTIONS]
+
+    if not collections:
+        return []
 
     all_items = []
     per_collection_k = max(top_k, 3)
@@ -845,17 +931,39 @@ def retrieve_memories(
         )
 
         for item in items:
-            item["weighted_score"] = item["score"]
+            # `.get` 而不是 `["score"]`：下面允许"没有 score 的条目"存活到排序阶段，
+            # 这里直接下标会在门槛过滤之后炸（字段缺失不该让整轮检索崩掉）。
+            item["weighted_score"] = item.get("score")
             item["weight"] = 1.0
 
         all_items.extend(items)
 
-    selected = fair_top_k(all_items, top_k=top_k, min_per_collection=FAIR_MIN_PER_COLLECTION)
+    # ── 相关性门槛 ──
+    # 没有 score 的条目保留（宁可多给一条，也不因为字段缺失把记忆吞掉），
+    # 它们会被 `fair_top_k` 排到最后，自然挤不进 top_k。
+    limit = max_distance()
+    relevant = [
+        it for it in all_items
+        if not isinstance(it.get("score"), (int, float)) or it["score"] <= limit
+    ]
 
-    print(f"\n====== RAG RETRIEVE u={user_id} c={character_id} ({len(collections)} collections) ======")
-    for item in selected:
-        print(f"  [{item['collection']}] score={item['score']:.4f} | {item['text'][:60]}")
-    print("==========================\n")
+    selected = fair_top_k(
+        relevant,
+        top_k=top_k,
+        min_per_collection=fair_floor(),
+        floor_collections=_FAIR_FLOOR_COLLECTIONS,
+    )
+
+    # 原来这里是 print()：每轮聊天都往 stdout 打一段分割线，
+    # 在 uvicorn 里和访问日志混在一起，且没法按级别关掉。改 logger.debug。
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "RAG retrieve u=%s c=%s collections=%s 命中=%d/%d 门槛=%.2f",
+            user_id, character_id, list(collections), len(selected), len(all_items), limit,
+        )
+        for item in selected:
+            logger.debug("  [%s] score=%.4f | %s",
+                         item["collection"], item["score"], str(item["text"])[:60])
 
     return selected
 
