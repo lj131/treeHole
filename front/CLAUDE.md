@@ -144,6 +144,12 @@ dist-electron/                 # 构建后的 Electron 代码
 - `message=null` 是常态（刚聊完、已问候过、功能关着），静默处理。
 - 失败**静默**：问候是点缀，不能拦住进聊天页。
 
+**分段后朗读要念整轮**：`Chat.vue` 的 `speak()` 用 `utils/chatBurst.ts`
+（`burstStartIndex` / `burstText`）把连续 continuation 气泡拼回全文再合成。
+踩过：分段后自动朗读只读了最后一段（"说完了。这回够详细了吧？"），手动还得点三次。
+段间**不加分隔符** —— 后端只在句末标点断，直接拼回去就是原文；加空格/换行会让 TTS
+念出奇怪停顿。`speakingIndex` 记的是**整轮第一条**的下标，不是被点的那条。
+
 **Initialization flow** (`Chat.vue` onMounted → `chatService.initChatService()`):
 1. 并发拉取：history, memory, favorability, character name, character list
 2. 并发拉取：current character detail, character state, relationship, long memory, events

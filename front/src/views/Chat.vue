@@ -239,9 +239,9 @@
               <button
                 v-if="msg.role === 'assistant' && msg.content && !msg.failed"
                 class="speak-btn"
-                :class="{ speaking: speakingIndex === i }"
-                :title="speakingIndex === i ? '停止朗读' : '朗读这条'"
-                @click="speak(i, msg.content)"
+                :class="{ speaking: speakingIndex === burstStartIndex(store.displayMessages, i) }"
+                :title="speakingIndex === burstStartIndex(store.displayMessages, i) ? '停止朗读' : '朗读这一整轮'"
+                @click="speak(i)"
               >
                 {{ speakingIndex !== i ? '▶' : speakPhase === 'loading' ? '⋯' : '■' }}
               </button>
@@ -555,6 +555,7 @@ import DiaryModal from '@/components/DiaryModal.vue'
 import CharacterPortrait3D from '@/components/3d/CharacterPortrait3D.vue'
 import { synthesizeSpeech } from '@/api/chat'
 import { echoText } from '@/utils/memoryEcho'
+import { burstStartIndex, burstText } from '@/utils/chatBurst'
 import {
   playTtsBlob,
   stopTtsAudio,
@@ -751,24 +752,27 @@ function toggleReadAloud() {
   if (!readAloudOn.value) stopSpeaking()
 }
 
-/** 朗读第 index 条；正在读它时再点一次 = 停止 */
-async function speak(index: number, content: string) {
-  if (speakingIndex.value === index) {
+/** 朗读这一**轮**（分段后可能是好几条气泡，不能只念最后一段） */
+async function speak(index: number) {
+  const msgs = store.displayMessages
+  const start = burstStartIndex(msgs, index)
+  const whole = burstText(msgs, index)
+  if (speakingIndex.value === start) {
     stopSpeaking()
     return
   }
   // 清洗 Markdown（否则会念出"星号""井号"），再按上限截断
-  const text = truncateForSpeech(cleanTextForSpeech(content))
+  const text = truncateForSpeech(cleanTextForSpeech(whole))
   if (!text) return
 
-  speakingIndex.value = index
+  speakingIndex.value = start
   speakPhase.value = 'loading'
   readAloudError.value = ''
   try {
     const blob = await synthesizeSpeech(text, store.currentCharacterId || undefined)
     // playTtsBlob 在「开始播放」时就 resolve；播完由 play-state 回调复位
     await playTtsBlob(blob)
-    if (speakingIndex.value === index) speakPhase.value = 'playing'
+    if (speakingIndex.value === start) speakPhase.value = 'playing'
   } catch (e) {
     // 明确报错，绝不静默失败 —— 引擎不可用（如上游 403）时用户必须知道原因
     readAloudError.value = e instanceof Error ? e.message : '朗读失败'
@@ -783,11 +787,12 @@ watch(
   (loading, wasLoading) => {
     if (!wasLoading || loading) return // 只认 true → false 的下降沿
     if (!readAloudOn.value) return
-    const msgs = store.displayMessages
-    const last = msgs[msgs.length - 1]
-    if (!last || last.role !== 'assistant' || !last.content || last.failed) return
-    speak(msgs.length - 1, last.content)
-  },
+  const msgs = store.displayMessages
+  const last = msgs[msgs.length - 1]
+  if (!last || last.role !== 'assistant' || !last.content || last.failed) return
+  // speak 内部会按 continuation 找到整轮的第一条并拼全文（分段后别只念最后一段）
+  speak(msgs.length - 1)
+},
 )
 
 onMounted(async () => {
