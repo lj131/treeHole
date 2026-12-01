@@ -29,6 +29,7 @@ vi.mock('@/api', () => ({
   getLongMemory: vi.fn<() => Promise<unknown>>().mockResolvedValue({ long_memory: [] }),
   getEvents: vi.fn<() => Promise<unknown>>().mockResolvedValue({ events: [] }),
   getProactive: vi.fn<() => Promise<unknown>>().mockResolvedValue({ message: null }),
+  getGreeting: vi.fn<() => Promise<unknown>>().mockResolvedValue({ message: null, level: 0, hours: 0 }),
 }))
 
 vi.mock('@/utils/notification', () => ({

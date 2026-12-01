@@ -802,6 +802,12 @@ onMounted(async () => {
     speakPhase.value = 'idle'
   })
   await initChatService()
+  // 「你终于来了」：离开一段时间回来时她主动说的第一句。
+  // **放在 initChatService 之后** —— 它要先 load 完历史，否则可能和刷新抢顺序。
+  // 服务端一次离开只给一次，所以重复挂载不会重复出现。
+  void store.fetchGreeting().then((added) => {
+    if (added) scrollToBottom()
+  })
   startProactivePolling()
   scrollToBottom()
 })

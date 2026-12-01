@@ -10,6 +10,7 @@ import {
   getLongMemory,
   getEvents,
   getProactive,
+  getGreeting,
 } from '@/api'
 import type {
   Character,
@@ -219,6 +220,30 @@ export const useChatStore = defineStore('chat', {
         else break
       }
       this.messages = msgs
+    },
+
+    /**
+     * 「你终于来了」—— 隔了一段时间回来时她的第一句话（2026-12-01）。
+     *
+     * 服务端负责判定 + 生成 + 落历史，这里只把结果补进当前视图。
+     * 返回是否真的加了一条（调用方据此决定要不要滚到底）。
+     */
+    async fetchGreeting(): Promise<boolean> {
+      if (this.loading) return false
+      try {
+        const res = await getGreeting()
+        if (!res.message) return false
+        this.messages.push({
+          role: 'assistant',
+          content: res.message,
+          id: ++this._msgSeq,
+          failed: false,
+        })
+        return true
+      } catch {
+        // 问候是点缀：网络失败就算了，不能拦住进聊天页
+        return false
+      }
     },
 
     /** 内部：流式完成后处理 */

@@ -150,6 +150,17 @@ export const getHistory = () => {
   return request<{ messages: ChatMessage[] }>('/history')
 }
 
+/**
+ * 「你终于来了」—— 隔了一段时间回来时她的第一句话（2026-12-01）。
+ *
+ * 服务端判定 + 生成 + **落历史**，所以刷新页面不会丢。
+ * `message` 为 `null` 是常态：刚聊完 / 这次离开已经问候过 / 功能关着。
+ * 判定纯函数在 `funcation/absence_greeting.py`。
+ */
+export const getGreeting = () => {
+  return request<{ message: string | null; level: number; hours: number }>('/chat/greeting')
+}
+
 export const getChatSummary = () => {
   return request<{ chat_summary: string[] }>('/chat-summary')
 }

@@ -136,6 +136,14 @@ dist-electron/                 # 构建后的 Electron 代码
 ⚠️ 别把头像放在第一条再 `align-items: flex-start` —— 本应用其它消息的头像都在气泡**下方**
 （和名字同一行），单独给分段消息换位置会前后不一致。
 
+**「你终于来了」（2026-12-01）**：`Chat.vue` 的 `onMounted` 在 `initChatService()`
+之后调 `store.fetchGreeting()`（`GET /chat/greeting`）。服务端负责判定 + 生成 + 落历史，
+前端只把返回的那一句 push 进 `messages` 并滚到底。
+
+- **一次离开只给一次**（服务端按 `last_chat_time` 幂等），所以重复挂载/刷新不会重复出现。
+- `message=null` 是常态（刚聊完、已问候过、功能关着），静默处理。
+- 失败**静默**：问候是点缀，不能拦住进聊天页。
+
 **Initialization flow** (`Chat.vue` onMounted → `chatService.initChatService()`):
 1. 并发拉取：history, memory, favorability, character name, character list
 2. 并发拉取：current character detail, character state, relationship, long memory, events

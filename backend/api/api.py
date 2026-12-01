@@ -39,6 +39,7 @@ from funcation import voice_pack, voice_store
 from funcation import audio_probe
 from funcation import digest
 from funcation import memory_echo
+from funcation import absence_greeting
 from funcation import reply_segmenter
 from funcation import system_config
 from funcation.auth import get_current_user, get_db, require_admin, require_approved, require_auth, require_chat_quota
@@ -1964,6 +1965,49 @@ def get_proactive_message(user = Depends(require_auth)):
     return {
         "message": mc.get_proactive_message(user.id, char_id)
     }
+
+
+@app.get("/chat/greeting")
+def get_absence_greeting(user = Depends(require_approved)):
+    """「你终于来了」—— 用户隔了一段时间回来时，她的第一句话。
+
+    判定是纯函数（`funcation/absence_greeting.should_greet`），这里只负责
+    生成 + 落历史 + 打标记。**一次离开只问候一次**（幂等键 = `last_chat_time` 的值）。
+
+    返回 `{"message": str | None, "level": 0-3, "hours": float}`。
+    `message=null` 是常态（刚聊完、已问候过、功能关着），前端静默处理。
+    """
+    char_id = mc.get_user_current_character_id(user.id)
+    character = mc.load_user_current_character(user.id) or {}
+    mem = mc.load_memory(user.id, char_id) or {}
+
+    level, hours = absence_greeting.should_greet(
+        mem, min_hours=_cfg_int("chat.absence_greeting_hours", 6)
+    )
+    if level <= 0:
+        return {"message": None, "level": 0, "hours": round(hours, 1)}
+
+    text = absence_greeting.generate(client, character, mem, level, hours)
+    if not text:
+        # 生成失败**不标记已问候** —— 否则这次离开就永远收不到那句话了
+        return {"message": None, "level": level, "hours": round(hours, 1)}
+
+    # 落历史：不落的话刷新一次就没了（用户会以为是自己幻觉）
+    try:
+        history = memory.load_memory(user.id, char_id) or []
+        history.append({"role": "assistant", "content": text})
+        memory.save_memory(user.id, char_id, history)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[greeting] 落历史失败（不影响本次显示）: %s", e)
+
+    try:
+        mem = absence_greeting.mark_greeted(mem)
+        mc.save_memory(user.id, char_id, mem)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[greeting] 打标记失败（可能重复问候一次）: %s", e)
+
+    return {"message": text, "level": level, "hours": round(hours, 1)}
+
 
 
 # 获取关心消息

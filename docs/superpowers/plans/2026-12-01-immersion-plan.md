@@ -250,6 +250,54 @@ Q: 明天有什么安排
    （并落历史，否则刷新就没了）。
 5. **可关**：`system_config` 加开关，默认开。
 
+### ✅ 执行结果（2026-12-01，已完成）
+
+**没想到的是：不需要新字段。** 原方案写"加 `last_seen_at` 记录用户进页面时间"——
+但 `last_chat_time`（`conversation_manager.py:273` 每次聊天后写）本身就够用，
+再拿 `absence_greeting.greeted_for` 记住"这次离开已经问候过"就是天然幂等键：
+聊过天 `last_chat_time` 自己会变，下一次离开自动重新具备资格。
+**少一个字段、少一处写入、少一个失同步点。**
+
+**改动**：
+
+| 文件 | 改了什么 |
+|---|---|
+| `funcation/absence_greeting.py`（新） | 纯函数 `level_for` / `should_greet` + prompt 约束 + 输出清洗 + `mark_greeted` |
+| `api/api.py` | 新增 `GET /chat/greeting`：判定 → LLM 生成 → 落历史 → 打标记 |
+| `funcation/system_config.py` | 「聊天节奏」组加 `chat.absence_greeting_hours`（默认 6，0=关闭） |
+| `api/chat.ts` | `getGreeting()` |
+| `chatStore.ts` | `fetchGreeting()`，失败静默 |
+| `Chat.vue` | `onMounted` 在 `initChatService()` **之后**调问候（否则和刷新抢顺序） |
+| `tests/test_absence_greeting.py`（新） | 29 条 |
+
+**三档语气实测**（同一角色，只改 `last_chat_time`）：
+
+| 离开 | level | 她说的 |
+|---|---|---|
+| 8 小时 | 1 | 「（抬了下眼）来了？正好，小羽那份名单我还想再对一遍。」 |
+| 30 小时 | 2 | 「（抬眼看了看，收回视线）还以为你不来了。名单我看了，还行。」 |
+| 102 小时 | 3 | 「（别过头）校庆的事我应下了，你要是有空就来看看，没空……也随你。」 |
+
+**完全分开了**：轻档是随口一提，中档有点情绪但不质问，强档先赌气再露在意。
+没有出现"我很想你"或"你怎么才回来"这种直白/算账式表达 —— `_TIER_GUIDE`
+里的上限和好感度约束起作用了。
+
+**幂等实测**：第一次 → `{"message": "...", "level": 3, "hours": 102.0}`，
+立刻第二次 → `{"message": null, "level": 0, "hours": 102.0}`。
+
+**前端实机**：Playwright 打开聊天页，最后一条 assistant 气泡是
+「（抬眼看了看，又低下头）还知道回来啊……名单的事，我记着呢。」，
+头像/名字/布局正常。
+
+**关键设计点**：
+- **生成失败不标记已问候** —— 否则这次离开就永远收不到那句话；
+- **落历史失败只记日志** —— 不落的话刷新一次就没了，用户会以为是自己幻觉；
+- `proactive.last_time` 在 30 分钟内就跳过（她刚发过梦/世界事件，别紧接着又来一句）；
+- 语气强度上限写死在 `_TIER_GUIDE`，不让模型自由发挥（说重了就是道德绑架）。
+
+**数据还原**：测试写入的 `last_chat_time` / `absence_greeting` 和 3 条问候历史，
+已从 `D:/mmmy/_bak_1201/linwan_pre_greeting.json` / `history_pre_greeting.json` 还原。
+
 ### 验收
 
 - 手动改 `last_chat_time` 造出 6h / 2d / 5d 三档，各跑一次真实 `/chat/greeting`，看语气是否真的分档；
@@ -282,7 +330,8 @@ Q: 明天有什么安排
 状态（2026-12-01）：
 ✅ 批次1  RAG 降噪        —— 完成。发现并修掉 story 剧透 + 结构化集合重复注入，790 条测试双环境全绿
 ✅ 批次2  分段回复        —— 完成。修掉多字符 token 断不开的问题；截图确认三条气泡读起来像连发
-⬜ 批次3  离开归来        —— 待做
+✅ 批次3  离开归来        —— 完成。三档语气实测分开；发现不需要 last_seen_at，用 last_chat_time 即可幂等
+—— 本轮三批全部结束。
 ```
 
 每批单独开执行计划（`YYYY-MM-DD-slug.md`），做完一批交付一批，不一次性推。

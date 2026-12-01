@@ -741,7 +741,34 @@ worker 随后端进程共生（后端重启 = 再冷一次）。**刻意不做�
 模型自己更慢时不该再额外等。
 
 **语音通话不受影响**：`conversation_manager` 的 TTS 队列按整段合成，分段会断句怪、嘴型乱。
+
+#### 「你终于来了」（离开归来的问候，2026-12-01）
+
+`GET /chat/greeting` → `funcation/absence_greeting.py`。
+
+在这之前系统**完全不知道"你多久没来了"**：`last_chat_time` 一直在写，没有任何地方读它。
+现有主动消息的触发源是梦境/冲突/世界事件/剧情，**没有一条是"因为想你"**。
+
+判定是纯函数 `should_greet(memory_data)`，返回 `(level, hours)`：
+
+| 离开时长 | level | 语气 |
+|---|---|---|
+| < 6h（`chat.absence_greeting_hours`，0=关闭） | 0 | 不问候 |
+| 6–24h | 1 | 轻描淡写，像随口一提 |
+| 1–3 天 | 2 | 有点情绪但不质问 |
+| > 3 天 | 3 | 先冷淡/赌气，或反过来忍不住关心（由性格决定） |
+
+三条硬约束：
+1. **一次离开只问候一次** —— 幂等键是 `last_chat_time` 的值，聊过天它自己就变了，
+   所以**不需要额外的 `last_seen_at` 字段**。标记存在 `memory_data["absence_greeting"]`。
+2. **不撞车** —— `proactive.last_time` 在 30 分钟内就跳过（她刚发过梦/世界事件）。
+3. **不过火** —— 语气上限写死在 `_TIER_GUIDE`，并受好感度约束（<40 要更疏远）。
+   "你怎么才回来"这种算账式表达在陪伴产品里是赶人走。
+
+生成失败**不标记已问候**（否则这次离开永远收不到那句话）；落历史失败只记日志
+（不落的话刷新一次就没了，用户会以为是自己幻觉）。
 - `POST /chat/tts` — 把一段文本合成为**当前角色音色**的语音（聊天页朗读用）。`require_approved`（**普通用户功能，不是管理员**，别照抄 `/voice/preview` 的管理员门）；不接收音色参数，按 `character_id` 解析角色绑定的语音包 —— 这是语音包在文本聊天场景生效的入口。复用 `voice_service.synthesize_speech()`，自带缓存。文本上限 `voice_pack.MAX_SYNTH_CHARS`（600），超限 400；引擎不可用 503 带原因。
+- `GET /chat/greeting` — 「你终于来了」：离开一段时间回来时的第一句。返回 `{message, level, hours}`，`message=null` 是常态（刚聊完/已问候过/关着）。服务端**判定 + 生成 + 落历史**，一次离开只给一次。见下文「你终于来了」一节。
 
 ### State & Memory
 - `GET /favorability` — Current favorability score

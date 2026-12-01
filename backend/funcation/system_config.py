@@ -154,6 +154,13 @@ FIELDS: List[ConfigField] = [
     ),
 
     # ---- 聊天节奏 ----
+    ConfigField(
+        "chat.absence_greeting_hours", "多久没聊算「离开」（小时）", "聊天节奏", "int",
+        _const_default("absence_greeting", "DEFAULT_MIN_HOURS", 6),
+        env="ABSENCE_GREETING_HOURS", minimum=0, maximum=720,
+        hint="隔这么久回来，她会主动说一句（「你终于来了」）。填 0 = 关闭。"
+             "一次离开只问候一次；离开越久语气越明显（6h / 1 天 / 3 天三档）。",
+    ),
     # 让回复像真人一样分几条发（`funcation/reply_segmenter.py`）。
     # 只在 `/chat/stream` 生效；语音通话的 TTS 队列**不分段**（会断句怪、嘴型乱）。
     ConfigField(
