@@ -213,10 +213,15 @@
             :key="i"
             v-show="msg.role === 'user' || msg.content || !store.loading"
             class="msg-row"
-            :class="msg.role"
+            :class="[msg.role, {
+              'is-continuation': msg.continuation,
+              'is-burst-end': isBurstEnd(i),
+            }]"
           >
+            <!-- 头像落在**这一轮的最后一条**：普通消息本来就是这个位置（气泡下方、名字旁边），
+                 分段后如果放第一条，头像会卡在两条气泡中间，看起来像换了个人说话。 -->
             <span
-              v-if="msg.role === 'assistant'"
+              v-if="msg.role === 'assistant' && isBurstEnd(i)"
               class="msg-avatar"
               :style="{ background: avatarOf(msg) ? 'transparent' : characterGradient }"
             >
@@ -226,7 +231,9 @@
 
             <div class="bubble-wrap">
               <div class="bubble" :class="{ 'bubble-failed': msg.failed }">{{ msg.content }}</div>
-              <span class="bubble-time">
+              <!-- 名字只在"这一轮的最后一条"出现：
+                   分段时一轮是好几条气泡，名字挂在中间会把整段读断。 -->
+              <span v-if="isBurstEnd(i)" class="bubble-time">
                 {{ msg.role === 'user' ? '你' : (nameOf(msg) || store.characterName) }}
               </span>
               <button
@@ -604,12 +611,31 @@ const mobileTabs = [
 // `displayMessages` 过滤掉了 system 消息，两者的 index 不相同。
 // 用错数组会让"第 N 条的记忆"显示到"第 M 条"上面（E2E 实测踩过）。
 // 用 computed 而不是在模板里直接调 echoText：函数调用每次渲染都会重算。
-const echoData = computed(() =>
-  store.displayMessages.map((m) => (m.role === 'assistant' ? echoText(m.memories) : null)),
-)
+//
+// 分段（2026-12-01）：一轮回复可能是好几个气泡，但「参考了哪些记忆」是**整轮**的属性。
+// 挂在第一个气泡上会让它卡在两条气泡中间（实测截图里就是这样，很割裂），
+// 所以挪到这一轮的**最后一条**气泡下面 —— 整段说完再显示"她参考了什么"。
+const echoData = computed(() => {
+  const msgs = store.displayMessages
+  const out = msgs.map(() => echoText(undefined))
+  msgs.forEach((m, i) => {
+    if (m.role !== 'assistant') return
+    const val = echoText(m.memories)
+    if (!val.label) return
+    let last = i
+    while (msgs[last + 1]?.continuation) last++
+    out[last] = val
+  })
+  return out
+})
 const echoLabels = computed(() => echoData.value.map((d) => (d ? d.label : '')))
 const echoGroups = computed(() => echoData.value.map((d) => (d ? d.groups : [])))
 const echoOpen = ref<Set<number>>(new Set())
+
+/** 这条是"一轮的最后一条"（后面没有 continuation）→ 头像和名字都挂在这里 */
+function isBurstEnd(index: number): boolean {
+  return !store.displayMessages[index + 1]?.continuation
+}
 
 function toggleEcho(index: number) {
   const next = new Set(echoOpen.value)
@@ -1270,6 +1296,33 @@ const onKeydown = (e: KeyboardEvent) => {
   align-items: flex-end;
   gap: 10px;
   margin-bottom: 20px;
+}
+
+/* 分段回复的后半截：贴紧上一条，并让出头像宽度（36 + gap 10） */
+.msg-row.is-continuation {
+  margin-top: -14px;
+  margin-bottom: 8px;
+  padding-left: 46px;
+}
+
+/* 这一轮的最后一条自己带头像，不需要再让位 */
+.msg-row.is-continuation.is-burst-end {
+  padding-left: 0;
+}
+
+.msg-row.is-continuation .bubble {
+  animation: bubble-in 180ms ease-out;
+}
+
+@keyframes bubble-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .msg-row.user {

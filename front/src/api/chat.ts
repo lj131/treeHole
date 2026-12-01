@@ -40,6 +40,12 @@ export interface StreamCallbacks {
   onInterjection?: (interjection: Interjection) => void
   /** 活动邀请（E11）：她约你出去（主答完成后，需满足好感度/时段等门槛）。 */
   onInvitation?: (invitation: Invitation) => void
+  /**
+   * 分段（2026-12-01）：主答在这里断一句，**后面还有 token**。
+   * 收到后应当另起一个气泡 —— 真人发消息也是分几条发的。
+   * 后端只在句末标点处断，且段数有上限（`chat.segment_max`）。
+   */
+  onBreak?: () => void
 }
 
 /**
@@ -108,6 +114,9 @@ export const sendChatStream = (
               // 不能被 token/done 分支抢走。
               if (Array.isArray(data.memories)) {
                 callbacks.onMemories?.(data.memories as MemoryEcho[])
+              } else if (data.break) {
+                // 分段：**必须在 token 分支之前判断**，否则会被当成空 token 吞掉。
+                callbacks.onBreak?.()
               } else if (data.interjection) {
                 // E8 插嘴是独立消息（不是主答的 token）
                 callbacks.onInterjection?.(data.interjection as Interjection)

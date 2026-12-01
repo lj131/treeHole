@@ -155,6 +155,55 @@ Q: 明天有什么安排
    分段会让 TTS 断句变怪、嘴型节奏乱。
 4. 边界：短回复（< 40 字）不拆；代码块/列表不拆；流式被 abort 时不留半截气泡。
 
+### ✅ 执行结果（2026-12-01，已完成）
+
+**踩到的真坑：token 是多字符的。**
+第一版实现只查"缓冲区最后一个字符是不是句号"。实测第一次跑就失败 ——
+整段 65 字的回复全挤进一个气泡，`break` 只在最后一句才发出（等于没切）。
+原因：DeepSeek 的 token 是 2~4 个汉字一块，`"清单。（停了一下）"` 作为一块到达时
+末尾是 `）`，句号在中间。**改成在块内部找断点、把一块切成"前半 / 断点 / 后半"**
+才真正生效（`ReplySegmenter.feed()` 返回事件列表而不是 bool）。
+
+**改动**（6 个文件 + 3 个新文件）：
+
+| 文件 | 改了什么 |
+|---|---|
+| `funcation/reply_segmenter.py`（新） | 纯逻辑切分器：句末标点断、引号未闭合不断、每段门槛一致、段数封顶 |
+| `api/api.py` | `/chat/stream` 接入切分器；`SEGMENT_GAP_SEC=0.35s` 仅在队列空时 sleep |
+| `funcation/system_config.py` | 新增「聊天节奏」组：`chat.segment_max`(3) / `chat.segment_min_chars`(50) |
+| `front/src/api/chat.ts` | 新增 `onBreak` 回调，`data.break` 分支放在 token 分支之前 |
+| `front/src/stores/chatStore.ts` | `msgIndex` 改 `let`；`memoriesIndex` 固定第一条；`_dropEmptyTrailingBubbles()`；错误时清整轮 |
+| `front/src/views/Chat.vue` | 分段气泡缩进 46px、头像/名字落在最后一条、记忆回响挪到最后一条、淡入动画 |
+| `front/src/types/api.ts` | `ChatMessage.continuation` |
+| `tests/test_reply_segmenter.py`（新） | 18 条 |
+| `front/src/stores/__tests__/chatStore.segment.spec.ts`（新） | 7 条 |
+
+**顺带修掉的老 bug**：`regenerate()` 只删最后一条 assistant 消息，
+而且 `send()` 会自己 push 用户消息 —— 结果界面上出现**两条一模一样的提问**。
+现在切到 `lastUserIdx` 再重发。
+
+**视觉迭代（截图验收 3 轮）**：
+1. 第一版：头像在第一条气泡底部 → 卡在两条气泡中间，看起来像换了个人说话。
+2. 第二版：头像改到第一条顶部（`align-items: flex-start`）→ 和其它消息"头像在气泡下方"
+   不一致，前后割裂。
+3. **定稿**：头像和名字都落在**这一轮的最后一条**（和普通消息同一位置），
+   其余气泡 `padding-left: 46px` 让位。截图确认三条气泡左对齐、头像在末尾、记忆回响在最后。
+
+**真实链路验收**（`/chat/stream` 实跑 + Playwright 截图）：
+```
+（回得挺快）名额。（顿了顿）钱和场地是死物，能算清。      ← 气泡 1
+名额是活人抢，谁都想多塞自己人。                          ← 气泡 2（无头像）
+（补了一句）我写的方案不按嗓门排，按实际需要排。            ← 气泡 3（头像 + 名字）
+                                                          💭 参考了 3 条记忆
+```
+读起来就是"她连发三条"，不是"她在念稿"。
+
+**测试**：后端 **806 条**双环境全绿；前端 215 单测 + type-check + lint:ci + build 全过。
+
+**数据还原**：验证过程往林婉的聊天历史写了 7 轮测试对话，已按内容定位裁掉
+（备份在 `D:/mmmy/_bak_1201/`）；`world_state/campus.json` 被 tick 推进过，已 `git checkout` 还原；
+`system_config.json` 回到 `{}`。
+
 ### 验收
 
 - 真浏览器截图：一条长回复呈现为 2–3 个气泡，间距正常、头像只出现一次；
@@ -232,7 +281,7 @@ Q: 明天有什么安排
 ```
 状态（2026-12-01）：
 ✅ 批次1  RAG 降噪        —— 完成。发现并修掉 story 剧透 + 结构化集合重复注入，790 条测试双环境全绿
-⬜ 批次2  分段回复        —— 待做
+✅ 批次2  分段回复        —— 完成。修掉多字符 token 断不开的问题；截图确认三条气泡读起来像连发
 ⬜ 批次3  离开归来        —— 待做
 ```
 

@@ -716,6 +716,31 @@ worker 随后端进程共生（后端重启 = 再冷一次）。**刻意不做�
 - `POST /chat` — Send message (non-streaming, fallback only)
 - `POST /chat/stream` — Send message (SSE streaming, default)
 - `GET /history` — Recent 10 messages
+
+#### SSE 事件类型（`/chat/stream`）
+
+| 事件 | 时机 | 前端处理 |
+|---|---|---|
+| `{"memories": [...]}` | 首个 token 之前，**空数组也发** | 挂到第一条气泡上 |
+| `{"token": "...", "speaker": ..., "speaker_name": ...}` | 每个 token | 追加到当前气泡 |
+| `{"break": true}` | 句末且该段够长（见下） | 另起一个气泡 |
+| `{"done": true, "favorability": N}` | 主答结束 | 收尾 |
+| `{"interjection": {...}}` | done 之后，群聊模式 | 追加一条别人的消息 |
+| `{"invitation": {...}}` | done 之后，活动邀请模式 | 弹邀请卡 |
+
+**分段回复（2026-12-01）**：`funcation/reply_segmenter.py` 在 token 流里找句末标点，
+够 `chat.segment_min_chars`（默认 50）就在那里断，最多 `chat.segment_max`（默认 3）段。
+只切**展示** —— `full_reply` 与落库历史仍是完整文本。
+
+⚠️ **token 是多字符的**（DeepSeek 常见 2~4 个汉字一块）。原实现只查 `buf[-1]` 是不是句号，
+遇到 `"清单。（停了一下）"` 这种块（末尾是 `）`）就**永远断不了** —— 实测整段 65 字
+全挤进一个气泡。现在 `feed()` 在块内部找断点，返回 `[(text, 片段), (break, None), ...]`，
+把一块切成"前半 / 断点 / 后半"，两块字各归各的气泡。
+
+`SEGMENT_GAP_SEC`（0.35s）只在 `token_queue.empty()` 时才 sleep ——
+模型自己更慢时不该再额外等。
+
+**语音通话不受影响**：`conversation_manager` 的 TTS 队列按整段合成，分段会断句怪、嘴型乱。
 - `POST /chat/tts` — 把一段文本合成为**当前角色音色**的语音（聊天页朗读用）。`require_approved`（**普通用户功能，不是管理员**，别照抄 `/voice/preview` 的管理员门）；不接收音色参数，按 `character_id` 解析角色绑定的语音包 —— 这是语音包在文本聊天场景生效的入口。复用 `voice_service.synthesize_speech()`，自带缓存。文本上限 `voice_pack.MAX_SYNTH_CHARS`（600），超限 400；引擎不可用 503 带原因。
 
 ### State & Memory

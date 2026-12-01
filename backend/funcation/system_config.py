@@ -153,6 +153,23 @@ FIELDS: List[ConfigField] = [
         restart_required=True,
     ),
 
+    # ---- 聊天节奏 ----
+    # 让回复像真人一样分几条发（`funcation/reply_segmenter.py`）。
+    # 只在 `/chat/stream` 生效；语音通话的 TTS 队列**不分段**（会断句怪、嘴型乱）。
+    ConfigField(
+        "chat.segment_max", "回复最多分几条", "聊天节奏", "int",
+        _const_default("reply_segmenter", "DEFAULT_MAX_SEGMENTS", 3),
+        minimum=1, maximum=5,
+        hint="1 = 不分段（回到一整段）。段数越多越像连发，太多会显得碎。",
+    ),
+    ConfigField(
+        "chat.segment_min_chars", "第一段最少字数", "聊天节奏", "int",
+        _const_default("reply_segmenter", "DEFAULT_MIN_CHARS", 50),
+        minimum=10, maximum=200,
+        hint="攒够这么多字才允许在句末断开，避免切出「嗯。」这种碎片。"
+             "第一段本来就随 token 实时出现，攒字不会增加等待。",
+    ),
+
     # ---- 记忆检索（RAG）----
     # 两项都**运行时读取**（`memory_rag.max_distance()` / `fair_floor()` 每次调用现读），
     # 改完下一轮聊天就生效，不用重启。

@@ -121,7 +121,10 @@ export const useChatStore = defineStore('chat', {
         failed: false,
       }
       this.messages.push(assistantMsg)
-      const msgIndex = this.messages.length - 1
+      // 当前正在流式写入的气泡。分段（break）之后会指向**新**气泡，
+      // 所以不能是 const —— 但 `memories` 永远挂在**第一条**上。
+      let msgIndex = this.messages.length - 1
+      const memoriesIndex = msgIndex
 
       const { abort } = sendChatStream(message, {
         // 记忆回响（E3）：后端在首个 token 之前发这个事件。
@@ -129,10 +132,27 @@ export const useChatStore = defineStore('chat', {
         // 这里不能把已累积的内容覆盖掉。
         onMemories: (memories: MemoryEcho[]) => {
           const msgs = [...this.messages]
-          const current = msgs[msgIndex]
+          const current = msgs[memoriesIndex]
           if (!current) return
-          msgs[msgIndex] = { ...current, memories }
+          msgs[memoriesIndex] = { ...current, memories }
           this.messages = msgs
+        },
+        // 分段（2026-12-01）：后端在句末断开，这里另起一个气泡。
+        // 标 `continuation` 让 UI 不再重复头像/名字（见 Chat.vue）。
+        onBreak: () => {
+          const msgs = [...this.messages]
+          const prev = msgs[msgIndex]
+          // 上一段是空的（比如断点正好落在流末尾）→ 不新建，避免空气泡
+          if (prev && !prev.content) return
+          msgs.push({
+            role: 'assistant',
+            content: '',
+            id: ++this._msgSeq,
+            failed: false,
+            continuation: true,
+          })
+          this.messages = msgs
+          msgIndex = msgs.length - 1
         },
         // E8 群聊插嘴：作为**一条新消息**入列（带说话者）。
         // 主答还在流式时它不会来（后端在 done 之后才发），所以不会打乱顺序。
@@ -167,10 +187,14 @@ export const useChatStore = defineStore('chat', {
           this.messages = msgs
         },
         onDone: (favorability: number) => {
+          this._dropEmptyTrailingBubbles()
           this._finishStream(favorability, assistantMsg)
         },
         onError: (errorMsg: string) => {
-          this.messages = this.messages.filter((m) => m.id !== assistantMsg.id)
+          // 分段后可能已经建了多个气泡，全部清掉（按本轮起始 id 往后切）
+          this.messages = this.messages.filter(
+            (m) => m.id !== assistantMsg.id && !(typeof m.id === 'number' && m.id > (assistantMsg.id as number)),
+          )
           this._markFailed(userMsg.id!, message, errorMsg)
           this.loading = false
           this.streaming = false
@@ -178,6 +202,23 @@ export const useChatStore = defineStore('chat', {
         },
       }, { group: this.groupMode, activityInvite: this.activityMode })
       this._abortFn = abort
+    },
+
+    /**
+     * 清掉尾部**空**的 assistant 气泡。
+     *
+     * 后端在句末断句，如果断点正好落在回复的最后一句上（流已经结束），
+     * 前端会收到 break 并新建一个气泡，但后面再没有 token 了 ——
+     * 于是留下一个空泡。这里在 done 时兜底收掉。
+     */
+    _dropEmptyTrailingBubbles() {
+      const msgs = [...this.messages]
+      while (msgs.length) {
+        const last = msgs[msgs.length - 1]
+        if (last && last.role === 'assistant' && !last.content) msgs.pop()
+        else break
+      }
+      this.messages = msgs
     },
 
     /** 内部：流式完成后处理 */
@@ -232,10 +273,12 @@ export const useChatStore = defineStore('chat', {
       if (lastUserIdx === -1) return
       const userMsg = msgs[lastUserIdx]
       if (!userMsg) return
-      // 删除最后的 assistant 消息（如果有的话）
-      if (lastAssistantIdx !== -1) {
-        this.messages = msgs.filter((_, i) => i !== lastAssistantIdx)
-      }
+      // 删掉这条 user 消息**及其后所有气泡**，再重新发一次。
+      // ⚠️ 两个坑都在这里：
+      //   ① 分段后一轮回复是**多个**气泡，只删最后一条会留下半截；
+      //   ② `send()` 自己会 push 一条 user 消息 —— 如果这里保留原 user 消息，
+      //      界面上就会出现两条一模一样的提问（老 bug，2026-12-01 一并修掉）。
+      this.messages = msgs.slice(0, lastUserIdx)
       await this.send(userMsg.content)
     },
 

@@ -120,6 +120,22 @@ dist-electron/                 # 构建后的 Electron 代码
 
 **State management**: Pinia stores with Options API style (`chatStore`, `authStore`) and Composition API style (`widgetStore`)。`chatStore` 是主 store：messages, character info, favorability, relationship, character state, events, long memory, available characters。`authStore` 管理登录状态、用户信息、pending 状态。`widgetStore` 管理挂件模式、主动冒泡开关、置顶偏好（localStorage）。
 
+**分段回复（2026-12-01）**：后端在句末推 `{"break": true}`，`chatStore.send()` 收到后
+**另起一个气泡**并标 `continuation: true`。要点：
+
+- `msgIndex` 是 `let`（会指向新气泡），`memoriesIndex` 是常量 —— 记忆回响**永远挂第一条**。
+- `onDone` 先跑 `_dropEmptyTrailingBubbles()`：断点正好落在最后一句时，会先建一个空泡再没有 token。
+- `onError` 要清掉**本轮所有**分段气泡（按 id 往后切），不是只删第一条。
+- `regenerate()` 切到 `lastUserIdx`（不是 `lastUserIdx + 1`）—— `send()` 自己会 push 用户消息，
+  保留原消息会导致界面上出现两条一样的提问（老 bug，一并修掉）。
+
+`Chat.vue` 的视觉规则：头像和名字**落在这一轮的最后一条**（`isBurstEnd(i)`），
+其余分段气泡 `padding-left: 46px` 让出头像宽度；记忆回响也挪到最后一条
+（挂在第一条会卡在两条气泡中间，实测很割裂）。
+
+⚠️ 别把头像放在第一条再 `align-items: flex-start` —— 本应用其它消息的头像都在气泡**下方**
+（和名字同一行），单独给分段消息换位置会前后不一致。
+
 **Initialization flow** (`Chat.vue` onMounted → `chatService.initChatService()`):
 1. 并发拉取：history, memory, favorability, character name, character list
 2. 并发拉取：current character detail, character state, relationship, long memory, events

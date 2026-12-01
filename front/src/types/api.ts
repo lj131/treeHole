@@ -200,6 +200,14 @@ export interface ChatMessage {
    * `undefined` = 还没收到（老消息）；`[]` = 这轮确实没参考。
    */
   memories?: MemoryEcho[]
+  /**
+   * 分段（2026-12-01）：这条是**同一轮回复的后半截**，不是新的一句话。
+   *
+   * 后端把长回复在句末切成几条发，前端渲染成独立气泡；
+   * 标了 `continuation` 的气泡**不再重复头像和名字**，
+   * 视觉上像"她连着发了三条"而不是"三个人在说话"。
+   */
+  continuation?: boolean
 }
 
 /** 一条被参考的记忆（E3）。**不带 score** —— 那是 distance，给用户看只会困惑。 */

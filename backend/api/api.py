@@ -39,6 +39,7 @@ from funcation import voice_pack, voice_store
 from funcation import audio_probe
 from funcation import digest
 from funcation import memory_echo
+from funcation import reply_segmenter
 from funcation import system_config
 from funcation.auth import get_current_user, get_db, require_admin, require_approved, require_auth, require_chat_quota
 from funcation.usage import record_usage
@@ -156,6 +157,20 @@ client = OpenAI(
 mc = MemoryCenter()
 
 logger = logging.getLogger(__name__)
+
+#: 分段之间的停顿（秒）。只在前端已经追上模型输出时才真的 sleep ——
+#: 模型本身更慢时不需要额外停，否则只是白白拖长总时长。
+#: 取 0.35s：短到不影响"她回得很快"，长到能看出"这是另一条消息"。
+SEGMENT_GAP_SEC = 0.35
+
+
+def _cfg_int(key: str, default: int) -> int:
+    """读整型配置，读不到就退回默认值（配置坏了不能打断聊天）。"""
+    try:
+        return int(system_config.get(key))
+    except (Exception, SystemExit):  # noqa: BLE001
+        return int(default)
+
 
 # 磁盘清理任务的强引用（防止被 GC 中途取消，见 lifespan）
 _cleanup_task = None
@@ -1114,6 +1129,12 @@ async def chat_stream(req: ChatRequest, user=Depends(require_chat_quota), db=Dep
         yield f"data: {json.dumps({'memories': memory_echo.pick_echoes(retrieved)}, ensure_ascii=False)}\n\n"
 
         full_reply = ""
+        # 分段：让回复像真人一样分几条发（见 funcation/reply_segmenter.py）。
+        # 只切**展示**，`full_reply` 与落库的历史仍是完整文本。
+        segmenter = reply_segmenter.ReplySegmenter(
+            min_chars=_cfg_int("chat.segment_min_chars", reply_segmenter.DEFAULT_MIN_CHARS),
+            max_segments=_cfg_int("chat.segment_max", reply_segmenter.DEFAULT_MAX_SEGMENTS),
+        )
         stream_thread = threading.Thread(target=_stream_producer, daemon=True)
         stream_thread.start()
 
@@ -1124,7 +1145,18 @@ async def chat_stream(req: ChatRequest, user=Depends(require_chat_quota), db=Dep
                 full_reply += data
                 # E8 群聊：带上说话者。**单聊模式下也带**（前端按开关决定显不显示），
                 # 这样事件结构一致，不用让前端猜测"这次有没有 speaker 字段"。
-                yield f"data: {json.dumps({'token': data, 'speaker': char_id, 'speaker_name': speaker_name}, ensure_ascii=False)}\n\n"
+                #
+                # 分段：一块 token 可能被切成"前半 / 断点 / 后半"三段 ——
+                # 断点前后的字必须分别落到两个气泡里，所以按事件逐条下发。
+                for kind, payload in segmenter.feed(data):
+                    if kind == reply_segmenter.EVENT_BREAK:
+                        yield f"data: {json.dumps({'break': True}, ensure_ascii=False)}\n\n"
+                        # 只在"我们已经追上模型"时才真的停一下 —— 队列里还压着 token
+                        # 说明模型本身就更慢，再睡只是白白拖长总时长。
+                        if token_queue.empty():
+                            await asyncio.sleep(SEGMENT_GAP_SEC)
+                    else:
+                        yield f"data: {json.dumps({'token': payload, 'speaker': char_id, 'speaker_name': speaker_name}, ensure_ascii=False)}\n\n"
             elif msg_type == "done":
                 break
             elif msg_type == "error":
