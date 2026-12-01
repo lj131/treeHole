@@ -715,7 +715,12 @@ worker 随后端进程共生（后端重启 = 再冷一次）。**刻意不做�
 ### Chat
 - `POST /chat` — Send message (non-streaming, fallback only)
 - `POST /chat/stream` — Send message (SSE streaming, default)
-- `GET /history` — Recent 10 messages
+- `GET /history` — Recent **10 user turns**（不是 10 条 message）
+
+`funcation/chat_history.py::recent_turns()` 按 `role == "user"` 找轮次起点，从倒数第 10 轮
+一直返回到结尾。分段后一轮 = 1 user + 最多 3 assistant（+ 插嘴 / 问候），写死
+`messages[-10:]` 只剩 2–3 轮，刷新一次就看不到刚才聊过的前几轮（2026-12-01 修）。
+切点一定落在 user 上，不会把一轮分段回复拦腰截断。
 
 #### SSE 事件类型（`/chat/stream`）
 

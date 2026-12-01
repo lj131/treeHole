@@ -136,6 +136,35 @@ def test_chat_history_persists(client, tmp_data_dir, approved_user):
     assert "assistant" in roles, roles
 
 
+def test_history_returns_recent_turns_not_ten_messages(client, tmp_data_dir, approved_user):
+    """/history 按「轮」返回，分段后不会因为 assistant 变多就少显示几轮。"""
+    from funcation import memory
+
+    token, _ = approved_user
+    client.post("/character/switch", json={"character_id": "linwan"},
+                headers={"Authorization": f"Bearer {token}"})
+    me = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+    uid = me.json()["user"]["id"]
+
+    msgs = []
+    for i in range(12):
+        msgs.append({"role": "user", "content": f"问{i}"})
+        for j in range(3):
+            msgs.append({
+                "role": "assistant",
+                "content": f"答{i}-{j}",
+                "continuation": j > 0,
+            })
+    memory.save_memory(uid, "linwan", msgs)
+
+    r = client.get("/history", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200, r.text
+    got = r.json()["messages"]
+    assert len(got) == 40, len(got)
+    assert got[0]["content"] == "问2"
+    assert got[-1]["content"] == "答11-2"
+
+
 def test_favorability_and_relationship(client, tmp_data_dir, approved_user):
     token, _ = approved_user
     client.post("/character/switch", json={"character_id": "linwan"},

@@ -24,7 +24,7 @@ import type {
 import type { ActivityInvitation } from '@/api/activity'
 import type { Interjection, Invitation } from '@/api/chat'
 import { sendNotification } from '@/utils/notification'
-import { expandBreaks } from '@/utils/chatBurst'
+import { burstText, expandBreaks } from '@/utils/chatBurst'
 
 export const useChatStore = defineStore('chat', {
   state: () => ({
@@ -257,9 +257,15 @@ export const useChatStore = defineStore('chat', {
       this.streaming = false
       this._abortFn = null
 
-      const lastAiMsg = [...this.messages].reverse().find(m => m.role === 'assistant')
-      if (lastAiMsg?.content) {
-        sendNotification(this.characterName, lastAiMsg.content)
+      // 分段后最后一条 assistant 只是「这一轮的尾巴」（比如"这回够详细了吧？"）。
+      // 桌面通知要念整轮，和 Chat.vue 的 speak() 用同一套拼接逻辑（2026-12-01 修）。
+      const lastAiIdx = this.messages.reduce(
+        (found, m, i) => (m.role === 'assistant' ? i : found),
+        -1,
+      )
+      if (lastAiIdx >= 0) {
+        const whole = burstText(this.messages, lastAiIdx)
+        if (whole) sendNotification(this.characterName, whole)
       }
 
       Promise.all([getCharacterState(), getRelationship(), getLongMemory(), getEvents()])

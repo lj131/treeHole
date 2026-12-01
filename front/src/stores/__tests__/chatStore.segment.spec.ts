@@ -37,6 +37,7 @@ vi.mock('@/utils/notification', () => ({
 }))
 
 import { useChatStore } from '@/stores/chatStore'
+import { sendNotification } from '@/utils/notification'
 
 /** 每次 send 都会注册一组回调，这里捕获最近一次，用来手动驱动事件流 */
 let captured: StreamCallbacks | null = null
@@ -58,6 +59,7 @@ describe('chatStore - 分段回复', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     sendChatStream.mockReset()
+    vi.mocked(sendNotification).mockClear()
   })
 
   it('break 之后另起一个气泡，标 continuation', async () => {
@@ -77,6 +79,21 @@ describe('chatStore - 分段回复', () => {
     expect(assistants[0]?.continuation).toBeFalsy()
     expect(assistants[1]?.content).toBe('第二句话。')
     expect(assistants[1]?.continuation).toBe(true)
+  })
+
+  it('桌面通知念整轮，不只最后一段', async () => {
+    const store = useChatStore()
+    armStream()
+
+    await store.send('你好')
+    const c = cb()
+    c.onToken?.('第一段。')
+    c.onBreak?.()
+    c.onToken?.('第二段。')
+    c.onDone?.(60)
+
+    expect(sendNotification).toHaveBeenCalledTimes(1)
+    expect(sendNotification).toHaveBeenCalledWith('林婉', '第一段。第二段。')
   })
 
   it('记忆回响只挂在第一条气泡上', async () => {

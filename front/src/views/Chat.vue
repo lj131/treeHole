@@ -243,7 +243,7 @@
                 :title="speakingIndex === burstStartIndex(store.displayMessages, i) ? '停止朗读' : '朗读这一整轮'"
                 @click="speak(i)"
               >
-                {{ speakingIndex !== i ? '▶' : speakPhase === 'loading' ? '⋯' : '■' }}
+                {{ burstStartIndex(store.displayMessages, i) !== speakingIndex ? '▶' : speakPhase === 'loading' ? '⋯' : '■' }}
               </button>
               <button
                 v-if="msg.failed"

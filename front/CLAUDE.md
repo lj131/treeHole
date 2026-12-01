@@ -153,6 +153,11 @@ dist-electron/                 # 构建后的 Electron 代码
 段间**不加分隔符** —— 后端只在句末标点断，直接拼回去就是原文；加空格/换行会让 TTS
 念出奇怪停顿。`speakingIndex` 记的是**整轮第一条**的下标，不是被点的那条。
 
+同一轮里的**桌面通知**也用 `burstText()` 拼整轮再发（`chatStore._finishStream()`）——
+只取最后一条 assistant 会变成"这回够详细了吧？"这种尾巴通知。
+按钮的 `▶ / ⋯ / ■` 和 `title` **全部**按 `burstStartIndex()` 判断，
+否则点第 2/3 条朗读时一轮里会同时出现 ▶ 和 ■（2026-12-01 修）。
+
 **Initialization flow** (`Chat.vue` onMounted → `chatService.initChatService()`):
 1. 并发拉取：history, memory, favorability, character name, character list
 2. 并发拉取：current character detail, character state, relationship, long memory, events
@@ -184,7 +189,7 @@ dist-electron/                 # 构建后的 Electron 代码
 **聊天页朗读（TTS 的第二条链路）**：语音通话之外，文本聊天也能听到角色说话。头部「朗读」开关（`utils/readAloud.ts` 持久化）+ 每条助手消息的朗读按钮。
 - 后端 `POST /chat/tts` **按角色解析语音包**（不传音色参数）—— 这是语音包在文本聊天生效的地方。
 - 播放复用 `playTtsBlob()`，它与 `playTtsAudio()` 共用内部 `playTtsBuffer()`：**嘴型是在这条路径里通过 AnalyserNode 驱动的**，另起一条播放路径会导致聊天页角色不动嘴。
-- 按钮是三态 `▶ / ⋯(合成中) / ■(播放中)`。**`playTtsBlob` 内部会先 `stopTtsAudio()`，那会发一次 `playing=false`** —— 播放状态回调必须只在 `playing` 阶段认这条通知，否则刚点亮的按钮会被立刻熄掉。
+- 按钮是三态 `▶ / ⋯(合成中) / ■(播放中)`，**同一轮的所有按钮状态一致**（按整轮首条算）。**`playTtsBlob` 内部会先 `stopTtsAudio()`，那会发一次 `playing=false`** —— 播放状态回调必须只在 `playing` 阶段认这条通知，否则刚点亮的按钮会被立刻熄掉。
 - 播放状态订阅用 `subscribeTtsPlayState()`（**多订阅**）；`setOnTtsPlayStateChange()` 是单订阅且已被 `voiceCallStore` 占用，而通话弹窗是浮在聊天页上的，两者会互相顶掉。
 - 合成前用 `cleanTextForSpeech()` 清洗 Markdown（否则会念出"星号""井号"、把 URL 念一长串）。
 

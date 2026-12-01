@@ -41,6 +41,7 @@ from funcation import digest
 from funcation import memory_echo
 from funcation import absence_greeting
 from funcation import reply_segmenter
+from funcation import chat_history
 from funcation import system_config
 from funcation.auth import get_current_user, get_db, require_admin, require_approved, require_auth, require_chat_quota
 from funcation.usage import record_usage
@@ -1381,8 +1382,10 @@ def save_profile(req: ChatRequest, user = Depends(require_approved)):
 def history(user = Depends(require_auth)):
     character = mc.load_user_current_character(user.id)
     messages = memory.load_memory(user.id, character["id"])
+    # 分段后一轮可能是 1 user + 3 assistant，写死 [-10:] 只剩 2–3 轮。
+    # 按用户轮次切，保证刷新后还能看到前几轮完整对话（2026-12-01 修）。
     return {
-        "messages": messages[-10:]
+        "messages": chat_history.recent_turns(messages)
     }
 
 
