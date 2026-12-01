@@ -72,6 +72,11 @@ class ReplySegmenter:
         self.max_segments = max(1, int(max_segments))
         self.buf = ""
         self.segments = 1
+        #: 每个断点在**整段回复**里的字符偏移。落进历史后，前端刷新时
+        #: 按同样的偏移把一条消息拆回多条气泡 —— 不然"连发三条"刷新后
+        #: 会合并成一条（2026-12-01 踩过）。
+        self.breaks: list[int] = []
+        self.consumed = 0
 
     # ------------------------------------------------------------------
     def _find_cut(self, text: str) -> int | None:
@@ -100,6 +105,7 @@ class ReplySegmenter:
         if not text:
             return events
 
+        self.consumed += len(text)
         cut = self._find_cut(text)
         if cut is None:
             self.buf += text
@@ -110,9 +116,19 @@ class ReplySegmenter:
         self.buf += head
         events.append((EVENT_TEXT, head))
         events.append((EVENT_BREAK, None))
+        # `consumed` 已经包含 tail，减去它才是断点的真实偏移
+        self.breaks.append(self.consumed - len(tail))
         self.buf = ""
         self.segments += 1
 
         # 尾巴进新段。长 token 里可能还藏着下一个断点，递归处理（会自然收敛）。
         events.extend(self.feed(tail))
         return events
+
+    def storage_breaks(self, total_chars: int) -> list[int]:
+        """要落进历史的断点：丢掉越界和正好落在末尾的。
+
+        流可能在最后一个句号上断开，前端会丢掉那个空尾泡
+        （`_dropEmptyTrailingBubbles`），历史里也不该留这个偏移。
+        """
+        return [b for b in self.breaks if 0 < b < total_chars]

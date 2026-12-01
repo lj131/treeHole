@@ -5,7 +5,8 @@
  * 手动朗读也要点三次 —— 这是分段改动带进来的真实 UX 退化。
  */
 import { describe, it, expect } from 'vitest'
-import { burstStartIndex, burstEndIndex, burstText } from '@/utils/chatBurst'
+import { burstStartIndex, burstEndIndex, burstText, expandBreaks } from '@/utils/chatBurst'
+import type { ChatMessage } from '@/types/api'
 
 type Msg = { continuation?: boolean; content: string }
 
@@ -56,5 +57,54 @@ describe('chatBurst', () => {
   it('历史消息里的 undefined content 被当成空串', () => {
     const msgs = [{ content: '第一段。', continuation: undefined }, { content: undefined as unknown as string, continuation: true }]
     expect(burstText(msgs, 0)).toBe('第一段。')
+  })
+})
+
+describe('expandBreaks（刷新后还原气泡）', () => {
+  const full = '第一段内容。第二段内容。第三段内容。'
+  // 断点在「。」之后：第 6 和第 12 个字符
+  const stored: ChatMessage[] = [
+    { role: 'user', content: '问题' },
+    { role: 'assistant', content: full, breaks: [6, 12] },
+  ]
+
+  it('一条带 breaks 的历史消息还原成三条气泡', () => {
+    const out = expandBreaks(stored)
+    expect(out).toHaveLength(4)
+    expect(out[1]?.content).toBe('第一段内容。')
+    expect(out[2]?.content).toBe('第二段内容。')
+    expect(out[3]?.content).toBe('第三段内容。')
+    expect(out[1]?.continuation).toBeFalsy()
+    expect(out[2]?.continuation).toBe(true)
+    expect(out[3]?.continuation).toBe(true)
+  })
+
+  it('拼回去等于原文，一个字不差', () => {
+    const out = expandBreaks(stored).slice(1)
+    expect(out.map((m) => m.content).join('')).toBe(full)
+  })
+
+  it('还原后不再带 breaks，避免二次展开', () => {
+    const out = expandBreaks(stored)
+    expect(out.every((m) => !m.breaks)).toBe(true)
+    expect(expandBreaks(out)).toEqual(out)
+  })
+
+  it('没有 breaks 的消息原样返回（同一个对象）', () => {
+    const plain: ChatMessage[] = [{ role: 'assistant', content: '就一句。' }]
+    expect(expandBreaks(plain)[0]).toBe(plain[0])
+  })
+
+  it('越界/非法偏移被忽略，不切出空气泡', () => {
+    const bad: ChatMessage[] = [
+      { role: 'assistant', content: '短。', breaks: [0, 2, 99, Number.NaN] },
+    ]
+    expect(expandBreaks(bad)).toEqual(bad)
+  })
+
+  it('乱序偏移按大小排好再切', () => {
+    const out = expandBreaks([{ role: 'assistant', content: full, breaks: [12, 6] }])
+    expect(out.map((m) => m.content).join('')).toBe(full)
+    expect(out[0]?.content).toBe('第一段内容。')
   })
 })

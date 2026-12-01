@@ -730,7 +730,13 @@ worker 随后端进程共生（后端重启 = 再冷一次）。**刻意不做�
 
 **分段回复（2026-12-01）**：`funcation/reply_segmenter.py` 在 token 流里找句末标点，
 够 `chat.segment_min_chars`（默认 50）就在那里断，最多 `chat.segment_max`（默认 3）段。
-只切**展示** —— `full_reply` 与落库历史仍是完整文本。
+只切**展示** —— `full_reply` 仍是完整文本；落库历史也是完整文本，但额外带
+`breaks`（断点在全文里的字符偏移），供刷新后还原气泡。
+
+`ReplySegmenter.breaks` 记录每个断点在全文里的偏移；`storage_breaks(len(full_reply))`
+在落历史前丢掉 0 / 越界 / 末尾偏移（前端 `_dropEmptyTrailingBubbles()` 会丢尾部空泡）。
+`_post_process(full_reply, breaks)` 把偏移一并写进 assistant 消息，前端 `expandBreaks()`
+负责还原。老历史没有 `breaks`，保持单气泡。
 
 ⚠️ **token 是多字符的**（DeepSeek 常见 2~4 个汉字一块）。原实现只查 `buf[-1]` 是不是句号，
 遇到 `"清单。（停了一下）"` 这种块（末尾是 `）`）就**永远断不了** —— 实测整段 65 字

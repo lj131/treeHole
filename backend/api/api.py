@@ -1072,12 +1072,15 @@ async def chat_stream(req: ChatRequest, user=Depends(require_chat_quota), db=Dep
         except Exception as exc:
             loop.call_soon_threadsafe(token_queue.put_nowait, ("error", str(exc)))
 
-    async def _post_process(full_reply: str):
+    async def _post_process(full_reply: str, breaks: list[int]):
         """SSE 关闭后在后台跑：保存历史 + 记忆提取 + 记录用量 + 等待 bg_agents。
 
         前端在 done 那一刻就拿到 favorability，loading 立刻消失；不阻塞 SSE 关闭。
+
+        `breaks` 是分段断点在全文里的字符偏移。存进历史，前端刷新时才能把
+        "连发三条"还原成三条 —— 否则一刷新就合并成一条（2026-12-01 修）。
         """
-        messages.append({"role": "assistant", "content": full_reply})
+        messages.append({"role": "assistant", "content": full_reply, "breaks": breaks})
         try:
             await loop.run_in_executor(
                 None,
@@ -1221,7 +1224,9 @@ async def chat_stream(req: ChatRequest, user=Depends(require_chat_quota), db=Dep
                 yield f"data: {json.dumps({'invitation': payload}, ensure_ascii=False)}\n\n"
 
         # 后处理（保存历史/记忆/用量）独立 task 跑，不阻塞 SSE 关闭
-        asyncio.create_task(_post_process(full_reply))
+        # 末尾的空段前端已丢掉，历史里也别留这个偏移
+        stored_breaks = segmenter.storage_breaks(len(full_reply))
+        asyncio.create_task(_post_process(full_reply, stored_breaks))
 
     return StreamingResponse(
         _stream_generator(),

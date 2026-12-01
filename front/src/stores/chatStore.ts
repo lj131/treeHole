@@ -24,6 +24,7 @@ import type {
 import type { ActivityInvitation } from '@/api/activity'
 import type { Interjection, Invitation } from '@/api/chat'
 import { sendNotification } from '@/utils/notification'
+import { expandBreaks } from '@/utils/chatBurst'
 
 export const useChatStore = defineStore('chat', {
   state: () => ({
@@ -95,7 +96,9 @@ export const useChatStore = defineStore('chat', {
       this.characterState = stateRes.state ?? {}
       this.relationship = relRes.relationship ?? {}
       this.favorability = relRes.favorability ?? 50
-      this.messages = historyRes.messages ?? []
+      // 历史里分段回复存的是"完整文本 + breaks 偏移"，还原成多条气泡，
+      // 否则刷新后"她连发的三条"会合并成一条（2026-12-01 修）。
+      this.messages = expandBreaks(historyRes.messages ?? [])
       this.longMemory = longMemRes.long_memory ?? []
       this.events = eventsRes.events ?? []
       this.availableCharacters = charsRes.characters ?? []

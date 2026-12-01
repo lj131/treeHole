@@ -143,3 +143,55 @@ def test_break_lands_exactly_after_punctuation():
     segs = split(text, chunk=4, min_chars=10, max_segments=3)
     for s in segs[:-1]:
         assert s.endswith("。"), f"段尾不是句号：{s!r}"
+
+
+# ── 断点偏移（刷新后还原气泡）─────────────────────────────
+
+
+def test_breaks_offsets_reconstruct_the_full_text():
+    """`breaks` 存进历史后，前端按偏移切片必须能拼回原文，一个字不差"""
+    text = (
+        "（沉默了几秒才回，语气还是硬，但没刚才那么冲了）名额。"
+        "大社团不肯让，小社团争不到。（又补一句）你问这个干嘛。"
+    )
+    seg = ReplySegmenter(min_chars=15, max_segments=3)
+    for i in range(0, len(text), 3):
+        seg.feed(text[i:i + 3])
+
+    assert len(seg.breaks) >= 1
+    assert seg.breaks == sorted(seg.breaks)
+    assert all(b <= len(text) for b in seg.breaks)
+
+    stored = seg.storage_breaks(len(text))
+    assert stored
+    assert all(0 < b < len(text) for b in stored)
+
+    pieces, prev = [], 0
+    for b in stored:
+        pieces.append(text[prev:b])
+        prev = b
+    pieces.append(text[prev:])
+    assert "".join(pieces) == text
+    # 每一段都该在句末断开（断点落在标点之后）
+    for p in pieces[:-1]:
+        assert p.endswith("。"), f"断点不在句末：{p!r}"
+
+
+def test_no_break_offset_at_very_end_after_storage_filter():
+    """末尾断点在落历史前会被丢掉（流里会先建空泡，前端也已经丢掉）"""
+    text = "第一句写满十五个字来凑门槛。第二句收尾。"
+    seg = ReplySegmenter(min_chars=15, max_segments=3)
+    for i in range(0, len(text), 2):
+        seg.feed(text[i:i + 2])
+
+    assert all(b < len(text) for b in seg.storage_breaks(len(text)))
+
+
+def test_breaks_match_number_of_break_events():
+    seg = ReplySegmenter(min_chars=10, max_segments=4)
+    events = []
+    for ch in "第一句话够长了。第二句话也够长。第三句再来一次。第四句收尾。":
+        events.extend(seg.feed(ch))
+
+    n_break = sum(1 for kind, _ in events if kind == EVENT_BREAK)
+    assert n_break == len(seg.breaks)

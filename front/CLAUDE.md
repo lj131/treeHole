@@ -128,6 +128,9 @@ dist-electron/                 # 构建后的 Electron 代码
 - `onError` 要清掉**本轮所有**分段气泡（按 id 往后切），不是只删第一条。
 - `regenerate()` 切到 `lastUserIdx`（不是 `lastUserIdx + 1`）—— `send()` 自己会 push 用户消息，
   保留原消息会导致界面上出现两条一样的提问（老 bug，一并修掉）。
+- 刷新还原：`refreshAll()` 用 `utils/chatBurst.ts` 的 `expandBreaks()` 把历史里的
+  "完整文本 + `breaks` 偏移"拆回多条气泡。非法/越界偏移忽略，展开后清掉 `breaks`
+  避免二次展开；老历史没有 `breaks`，保持单气泡。
 
 `Chat.vue` 的视觉规则：头像和名字**落在这一轮的最后一条**（`isBurstEnd(i)`），
 其余分段气泡 `padding-left: 46px` 让出头像宽度；记忆回响也挪到最后一条
