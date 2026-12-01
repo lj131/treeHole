@@ -787,6 +787,7 @@ MMD：CharactersView 传 .pmx/.pmd + 贴图 + .vmd
 
 - **单一根级 repo**（`treeHole/.git`）。早期 `backend/`、`front/` 各自有独立 repo，已合并，现在**没有** `backend/.git` / `front/.git`。
 - GitHub Actions CI (`.github/workflows/ci.yml`)：push / PR 触发，跑后端 pytest（DeepSeek/ChromaDB 全 mock）+ 前端 vitest + Playwright e2e（仅 chromium，**没有后端进程** → 新 E2E 用例必须能在无后端时优雅 skip）。
+- **CI runner 固定 `ubuntu-24.04`**：`ubuntu-latest` 已切到 26.04，Playwright 1.60 明确不支持（`npx playwright install --with-deps chromium` 直接失败）。等 Playwright 支持 26.04 再改回 `ubuntu-latest`。
 - GitHub Actions deploy (`.github/workflows/deploy.yml`)：构建两个镜像，验证后端起得来，SSH 部署。
 - Docker Compose: `docker compose up -d`，nginx (80) 代理 `/api/*`→后端，`/voice/*`→后端 WS，`/`→前端 SPA。
 - **推之前先在两种环境跑一遍**：本机 + `VOICE_CLONE_VENV=<不存在路径>` 模拟 CI（本机有 voice-clone sidecar，CI 没有，只在一种环境下绿过不代表 CI 也绿）。

@@ -16,7 +16,8 @@ jobs:
   # 后端：pytest（agent 单测 + API 集成测试，DeepSeek/ChromaDB 全 mock）
   # ============================================================
   backend:
-    runs-on: ubuntu-latest
+    # 固定 24.04：ubuntu-latest 已切到 26.04，系统包与 Playwright 都未适配。
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: backend
@@ -53,7 +54,9 @@ jobs:
   # 前端：type-check + vitest 单测 + Playwright e2e（仅 chromium）
   # ============================================================
   frontend:
-    runs-on: ubuntu-latest
+    # Playwright 1.60 明确不支持 ubuntu 26.04（chromium 装不上）。
+    # 固定 24.04，等 Playwright 支持 26.04 再改回 ubuntu-latest。
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: front
