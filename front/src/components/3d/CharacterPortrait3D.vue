@@ -13,8 +13,33 @@
 
       <div class="portrait-stage" :class="{ 'is-popout': popOut }" :style="stageStyle">
         <VRMAvatar
+          v-if="!activeIsMmd"
           ref="avatarRef"
           :model-url="activeModelUrl"
+          :width="canvasWidth"
+          :height="canvasHeight"
+          :transparent="popOut"
+          :background="popOut ? 'transparent' : '#16162a'"
+          :enable-controls="enableControls"
+          :expression="expression"
+          :expression-weight="expressionWeight"
+          :enable-gaze-control="enableGazeControl"
+          :enable-body-follow="enableBodyFollow"
+          :framing="framing"
+          :model-scale="render.scale"
+          :rotation-y="render.rotationY"
+          :camera-padding="cameraPadding"
+          :auto-rotate="render.autoRotate"
+          @load-error="onLoadError"
+          @model-loaded="onModelLoaded"
+          @avatar-click="emit('avatarClick')"
+        />
+        <!-- MMD 没有 VRM 的 expressionManager/humanoid，走独立组件但暴露同一组方法 -->
+        <MmdAvatar
+          v-else
+          ref="avatarRef"
+          :model-url="activeModelUrl"
+          :mmd="modelConfig?.mmd ?? null"
           :width="canvasWidth"
           :height="canvasHeight"
           :transparent="popOut"
@@ -55,6 +80,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import VRMAvatar from './VRMAvatar.vue'
+import MmdAvatar from './MmdAvatar.vue'
 import {
   isWebGLAvailable,
   resolveModelRender,
@@ -133,10 +159,21 @@ const emit = defineEmits<{
   avatarClick: []
 }>()
 
-const avatarRef = ref<InstanceType<typeof VRMAvatar> | null>(null)
+/** 两个 Avatar 组件对外暴露同一组方法；只声明真正用到的部分。 */
+interface AvatarHandle {
+  updateMouthMorph: (intensity: number) => void
+  playCue?: (kind: AvatarCueKind) => void
+  updateGazePosition?: (x: number, y: number) => void
+  clearGazeMouse?: () => void
+  updateInputState?: (focused: boolean, hasContent: boolean) => void
+}
+
+const avatarRef = ref<AvatarHandle | null>(null)
 const webglOk = ref(false)
 const useStatic = ref(false)
 const activeModelUrl = ref(DEFAULT_VRM_URL)
+/** 实际在渲染的组件类型；MMD 加载失败回退 demo 时必须切回 VRMAvatar。 */
+const activeIsMmd = ref(false)
 
 const boxStyle = computed(() => ({
   width: `${props.width}px`,
@@ -179,8 +216,8 @@ const render = computed(() =>
   }),
 )
 
-/** 是否在用内置 demo 模型（角色还没配自己的模型） */
-const isFallbackModel = computed(() => render.value.isFallback)
+/** 是否在用内置 demo 模型（MMD 加载失败回退后也算） */
+const isFallbackModel = computed(() => activeModelUrl.value === DEFAULT_VRM_URL)
 
 /** 表情解析：心情优先 → 好感度 → 模型配置的默认表情 */
 const resolvedExpression = computed(() =>
@@ -226,6 +263,8 @@ watch(() => props.inputState, (state) => {
 }, { deep: true })
 
 function resetModelUrl() {
+  const fmt = props.modelConfig?.format?.toLowerCase()
+  activeIsMmd.value = render.value.isFallback === false && (fmt === 'pmx' || fmt === 'pmd')
   activeModelUrl.value = preferredModelUrl.value
   useStatic.value = false
 }
@@ -233,6 +272,7 @@ function resetModelUrl() {
 function onLoadError() {
   if (activeModelUrl.value !== DEFAULT_VRM_URL) {
     activeModelUrl.value = DEFAULT_VRM_URL
+    activeIsMmd.value = false
     return
   }
   useStatic.value = true

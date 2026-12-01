@@ -552,6 +552,9 @@ const loadModel = async (url: string) => {
     loader.register((parser: any) => new VRMLoaderPlugin(parser));
 
     const gltf = await loader.loadAsync(url);
+    // 切换模型 / 组件卸载期间 scene 可能已释放；此时往里 add 会抛
+    // "Cannot read properties of null (reading 'add')"，属于竞态而非加载失败。
+    if (!scene) return;
     const loadedVrm = gltf.userData.vrm as VRM | undefined;
     const target = loadedVrm ? loadedVrm.scene : gltf.scene;
 
@@ -645,6 +648,7 @@ const loadModel = async (url: string) => {
     // 所以改发根节点 —— VRM 与 glTF 都能用
     emit('modelLoaded', currentRoot);
   } catch (err) {
+    if (!scene) return;
     console.error('[VRMAvatar] 加载失败:', err);
     error.value = err instanceof Error ? err.message : '模型加载失败';
     emit('loadError', error.value);

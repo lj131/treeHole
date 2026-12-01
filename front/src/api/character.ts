@@ -93,7 +93,7 @@ export const uploadCharacterAvatar = async (file: File) => {
 export { request }
 
 // ============================================================
-// 3D 模型（VRM / glTF）
+// 3D 模型（VRM / glTF / MMD）
 // ============================================================
 
 /** 读取角色的 3D 模型配置（未配置时 model3d 为 null） */
@@ -130,7 +130,58 @@ export const uploadCharacterModel = async (file: File, characterId?: string) => 
   if (body.error) {
     throw new Error(body.error)
   }
-  return body as { message: string; model3d: Model3DConfig }
+  return body as { message: string; model3d: Model3DConfig; warning?: string }
+}
+
+/**
+ * 上传 MMD 整套资源（.pmx/.pmd + 贴图 + .vmd 动作）并绑定到角色。
+ * 必须走独立接口：MMDLoader 依赖 PMX 内部的相对贴图路径，不能单文件上传。
+ */
+export const uploadMmdCharacterModel = async (
+  model: File,
+  textures: File[],
+  motions: File[],
+  characterId?: string,
+) => {
+  const formData = new FormData()
+  formData.append('model', model)
+  textures.forEach((file) => formData.append('textures', file))
+  motions.forEach((file) => formData.append('motions', file))
+
+  const base = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
+  const qs = characterId ? `?character_id=${encodeURIComponent(characterId)}` : ''
+  const headers: Record<string, string> = {}
+  try {
+    const token = localStorage.getItem('auth_token')
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`
+    }
+  } catch {
+    // localStorage 不可用，忽略
+  }
+  const res = await fetch(`${base}/character/model/mmd${qs}`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || err.error || 'MMD 模型上传失败')
+  }
+  const body = (await res.json()) as {
+    error?: string
+    message?: string
+    model3d?: Model3DConfig
+    warning?: string
+  }
+  if (body.error) {
+    throw new Error(body.error)
+  }
+  return body as {
+    message: string
+    model3d: Model3DConfig
+    warning?: string
+  }
 }
 
 /** 局部更新 3D 模型配置（缩放 / 相机 / 表情等） */

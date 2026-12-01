@@ -16,6 +16,8 @@ from funcation import model3d
     ("AVATAR.VRM", "vrm"),
     ("model.glb", "glb"),
     ("scene.gltf", "gltf"),
+    ("miku.pmx", "pmx"),
+    ("old.pmd", "pmd"),
     ("  spaced.glb  ", "glb"),
     ("model.fbx", None),
     ("model.zip", None),
@@ -183,3 +185,65 @@ def test_config_summary():
 def test_config_summary_infers_missing_format():
     summary = model3d.config_summary({"model3d": {"url": "/models/a.glb"}})
     assert summary["format"] == "glb"
+
+
+# ---------- MMD ----------
+
+@pytest.mark.parametrize("name,kind", [
+    ("body.png", "texture"),
+    ("tex/face.JPG", "texture"),
+    ("dance.vmd", "motion"),
+])
+def test_validate_mmd_asset_ok(name, kind):
+    assert model3d.validate_mmd_asset(name, 1024, kind)
+
+
+def test_validate_mmd_asset_rejects_wrong_kind():
+    with pytest.raises(ValueError, match="贴图"):
+        model3d.validate_mmd_asset("dance.vmd", 1024, "texture")
+    with pytest.raises(ValueError, match="动作"):
+        model3d.validate_mmd_asset("body.png", 1024, "motion")
+
+
+@pytest.mark.parametrize("name", [
+    "/etc/passwd",
+    "../evil.png",
+    "tex/../../evil.png",
+    "C:/x.png",
+    "a//b.png",
+])
+def test_safe_asset_path_rejects_traversal(name):
+    with pytest.raises(ValueError):
+        model3d.safe_asset_path(name)
+
+
+def test_safe_asset_path_preserves_relative_dirs_and_unicode():
+    assert model3d.safe_asset_path("tex\\颜文字.png") == "tex/颜文字.png"
+
+
+def test_normalize_mmd_keeps_motions_and_resource_path():
+    cfg = model3d.build_default_config(
+        "/models/abc/miku.pmx",
+        "pmx",
+        mmd={
+            "resource_path": "/models/abc/",
+            "motions": ["/models/abc/dance.vmd", "/models/abc/idle.vmd"],
+            "active_motion": "/models/abc/idle.vmd",
+            "textures": ["/models/abc/tex/body.png", "../bad.png"],
+        },
+    )
+    assert cfg["format"] == "pmx"
+    assert cfg["mmd"]["resource_path"] == "/models/abc/"
+    assert cfg["mmd"]["motions"] == ["/models/abc/dance.vmd", "/models/abc/idle.vmd"]
+    assert cfg["mmd"]["active_motion"] == "/models/abc/idle.vmd"
+    assert cfg["mmd"]["textures"] == ["/models/abc/tex/body.png"]
+
+
+def test_normalize_mmd_falls_back_to_first_motion():
+    cfg = model3d.build_default_config(
+        "/models/abc/miku.pmx",
+        "pmx",
+        mmd={"motions": ["/models/abc/a.vmd"]},
+    )
+    assert cfg["mmd"]["active_motion"] == "/models/abc/a.vmd"
+    assert cfg["mmd"]["resource_path"] == ""

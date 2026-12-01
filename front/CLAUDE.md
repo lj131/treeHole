@@ -82,7 +82,7 @@ src/
     ├── VoiceCallButton.vue    # Floating voice call button
     ├── VoiceCallModal.vue     # Voice call modal with controls（含 3D 头像 + lip-sync）
     ├── StoryTree.vue          # 单剧情树状图组件（主线脊柱+分支侧枝）
-    ├── 3d/                    # LIVE3D：ThreeScene / VRMAvatar / CharacterPortrait3D / LipSyncEngine
+    ├── 3d/                    # LIVE3D：ThreeScene / VRMAvatar / MmdAvatar / CharacterPortrait3D / LipSyncEngine
     └── icons/                 # SVG 图标
 electron/
 ├── main.ts                    # Electron 主进程
@@ -162,6 +162,22 @@ dist-electron/                 # 构建后的 Electron 代码
 - `Chat.vue` 在 `loading` 下降沿和归来问候时触发，`VoiceCallModal` 在 `response` 时触发；
 - `cleanTextForSpeech()` 剥掉已识别动作词，TTS 不再念「抬了下眼」。
 降级成静态头像时 `playCue()` 是 safe no-op，别让 3D 不可用影响聊天。
+
+**MMD 完整兼容（2026-12-01）**：`CharacterPortrait3D` 按 `model3d.format` 在
+`VRMAvatar`（VRM/glTF）与 `MmdAvatar`（`.pmx`/`.pmd`）之间切换，对上层暴露同一组方法
+（`playCue` / `updateMouthMorph` / `updateGazePosition` 等），Chat 与 VoiceCallModal 不用改。
+- `src/vendor/mmd/` 是从 three 0.169 原样搬来的 `MMDLoader` + `mmdparser` + `MMDToonShader`：
+  **three 0.185 已移除内置 MMDLoader**，别改成 `three/examples/jsm/...` 的 import。
+  vendor 目录在 `.oxlintrc.json` 的 `ignorePatterns` 里（第三方源码不过 lint）。
+- **资源 URL 必须过 `toModelUrl()`**：`/models/{token}/...` 是后端地址，直接交给 MMDLoader
+  会打到 Vite dev server 的 5173 端口，VMD 会拿到 HTML 而不是二进制。
+- **材质要替换**：MMDToonMaterial 在 three 0.185 下不产出可见像素（几何正常），
+  `upgradeMmdMaterials()` 转为 `MeshLambertMaterial` 并保留颜色/贴图，统一 `DoubleSide`
+  （MMD 面序与 glTF 不同，单面剔除会让整块模型消失）。
+- 表情/眨眼/嘴型走 morph target（日文名优先、英文别名兜底）；VMD 用 `AnimationMixer`
+  循环播放，且每帧先撤销上一帧叠加的骨骼偏移再更新 mixer，避免无动画轨道的骨骼漂移。
+- MMD 加载失败时 `CharacterPortrait3D.onLoadError()` 会切回 VRMAvatar + 内置 demo，不会白屏。
+  角色页配置弹窗支持模型 / 贴图 / 动作三组多文件选择，`active_motion` 可切换。
 
 同一轮里的**桌面通知**也用 `burstText()` 拼整轮再发（`chatStore._finishStream()`）——
 只取最后一条 assistant 会变成"这回够详细了吧？"这种尾巴通知。
@@ -627,12 +643,13 @@ front/src/components/3d/
 
 关键文件：
 - `components/3d/CharacterPortrait3D.vue` — Chat/通话/挂件用封装（降级 + 表情 + lip-sync + 注视状态传递 + 后端配置解析）
-- `components/3d/VRMAvatar.vue` — 表情平滑过渡 + idle 优化 + 嘴型同步 + 配置驱动变换（缩放/朝向/取景/自转）
+- `components/3d/VRMAvatar.vue` — VRM/glTF：表情平滑过渡 + idle 优化 + 嘴型同步 + 配置驱动变换（缩放/朝向/取景/自转）
+- `components/3d/MmdAvatar.vue` — MMD：vendor MMDLoader + morph 表情/嘴型 + VMD 动画 + 材质升级
 - `components/3d/GazeController.ts` — 注视混合控制器
 - `components/3d/LipSyncEngine.ts` — 增强版语音同步引擎
 - `utils/avatar3d.ts` — WebGL 检测、模型 URL 解析（`resolveModelRender`）、配置归一化、好感度→表情
-- `api/character.ts` — `getCharacterModel` / `uploadCharacterModel` / `updateCharacterModelConfig` / `deleteCharacterModel`
-- `views/CharactersView.vue` — 卡片「3D」入口 + 模型配置弹窗（上传 / 缩放 / 相机距离 / 朝向 / 自转 / 默认表情 / 移除 + 实时预览）
+- `api/character.ts` — `getCharacterModel` / `uploadCharacterModel` / `uploadMmdCharacterModel` / `updateCharacterModelConfig` / `deleteCharacterModel`
+- `views/CharactersView.vue` — 卡片「3D」入口 + 模型配置弹窗（VRM/glTF 单文件、MMD 整包多文件 / 缩放 / 相机距离 / 朝向 / 自转 / 默认表情 / 播放动作 / 移除 + 实时预览）
 - `services/webrtcService.ts` — `subscribeTtsLipSync` / TTS 频谱循环
 - `views/Chat.vue` — 输入状态检测 + 鼠标追踪集成
 

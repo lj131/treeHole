@@ -14,7 +14,7 @@ from typing import Any
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -276,6 +276,30 @@ def _delete_managed_file(url: str | None, prefix: str, label: str) -> bool:
 def _delete_managed_model_file(url: str | None) -> bool:
     """删除角色 3D 模型文件（`/models/` 前缀）。True = 已清理干净（含本就不存在）。"""
     return _delete_managed_file(url, "/models/", "模型文件")
+
+
+def _delete_managed_model_assets(config: dict[str, Any] | None) -> bool:
+    """删除模型本体 + MMD 贴图/动作 + MMD 资源目录（外链一律忽略）。"""
+    if not isinstance(config, dict):
+        return True
+    ok = _delete_managed_model_file(config.get("url"))
+    mmd = config.get("mmd") if isinstance(config.get("mmd"), dict) else {}
+    for key in ("motions", "textures"):
+        urls = mmd.get(key) if isinstance(mmd.get(key), list) else []
+        for url in urls:
+            if isinstance(url, str):
+                ok = _delete_managed_model_file(url) and ok
+
+    resource_path = mmd.get("resource_path")
+    if isinstance(resource_path, str) and resource_path.startswith("/models/"):
+        rel = resource_path[len("/models/"):].strip("/")
+        if rel and ".." not in rel:
+            target = os.path.join(MODELS_DIR, rel.split("/")[0])
+            try:
+                shutil.rmtree(target, ignore_errors=True)
+            except (Exception, SystemExit):  # noqa: BLE001 - 清理失败不阻断解绑
+                ok = False
+    return ok
 
 
 def _delete_managed_avatar_file(url: str | None) -> bool:
@@ -1611,6 +1635,7 @@ class Model3DConfigRequest(BaseModel):
     default_expression: str | None = None
     auto_rotate: bool | None = None
     background: str | None = None
+    mmd: dict[str, Any] | None = None
 
 
 def _now_iso() -> str:
@@ -1659,6 +1684,8 @@ async def upload_character_model(
         size = os.path.getsize(tmp_path)
         try:
             ext, fmt = model3d.validate_upload(file.filename, size)
+            if model3d.is_mmd_format(fmt):
+                raise ValueError("MMD 模型请走 /character/model/mmd，需同时上传贴图和动作资源")
         except ValueError as e:
             return {"error": str(e)}
 
@@ -1674,13 +1701,105 @@ async def upload_character_model(
 
     old = character.get("model3d") if isinstance(character.get("model3d"), dict) else {}
     if old.get("url") != f"/models/{filename}":
-        _delete_managed_model_file(old.get("url"))
+        _delete_managed_model_assets(old)
 
     config = model3d.build_default_config(f"/models/{filename}", fmt, updated_at=_now_iso())
     character["model3d"] = config
     mc.save_character(character)
 
     return {"message": "模型上传成功", "model3d": config}
+
+
+# 上传 MMD 模型（PMX/PMD + 贴图 + VMD 动作）
+@app.post("/character/model/mmd")
+async def upload_character_mmd_model(
+    model: UploadFile = File(...),
+    textures: list[UploadFile] = File(default=[]),
+    motions: list[UploadFile] = File(default=[]),
+    character_id: str | None = Form(None),
+    user = Depends(require_approved),
+):
+    """上传 MMD 模型及其附属资源并绑定到角色。
+
+    MMD 的贴图路径写在 PMX/PMD 内部，不能随便改名 —— 所以整套资源放进
+    `/models/{token}/` 子目录并保留相对路径，`MMDLoader.setResourcePath()` 指到这里。
+    """
+    character = _load_owned_character(user, character_id)
+    token = uuid.uuid4().hex[:12]
+    bundle_dir = os.path.join(MODELS_DIR, token)
+    os.makedirs(bundle_dir, exist_ok=True)
+
+    def _write(upload: UploadFile, dest: str) -> int:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            shutil.copyfileobj(upload.file, f)
+        return os.path.getsize(dest)
+
+    committed = False
+    try:
+        tmp_model = os.path.join(bundle_dir, f".model_{uuid.uuid4().hex}.part")
+        try:
+            size = _write(model, tmp_model)
+            ext, fmt = model3d.validate_upload(model.filename, size)
+            if not model3d.is_mmd_format(fmt):
+                raise ValueError("MMD 上传仅支持 .pmx / .pmd 模型")
+            model_filename = model3d.build_model_filename(character["id"], ext, token)
+            os.replace(tmp_model, os.path.join(bundle_dir, model_filename))
+        finally:
+            if os.path.exists(tmp_model):
+                try:
+                    os.remove(tmp_model)
+                except (Exception, SystemExit):
+                    pass
+
+        texture_urls: list[str] = []
+        for upload in textures:
+            rel = model3d.safe_asset_path(upload.filename or "")
+            model3d.validate_mmd_asset(
+                upload.filename,
+                _write(upload, os.path.join(bundle_dir, rel)),
+                "texture",
+            )
+            texture_urls.append(f"/models/{token}/{rel}")
+
+        motion_urls: list[str] = []
+        for upload in motions:
+            rel = model3d.safe_asset_path(upload.filename or "")
+            model3d.validate_mmd_asset(
+                upload.filename,
+                _write(upload, os.path.join(bundle_dir, rel)),
+                "motion",
+            )
+            motion_urls.append(f"/models/{token}/{rel}")
+
+        resource_path = f"/models/{token}/"
+        config = model3d.build_default_config(
+            f"{resource_path}{model_filename}",
+            fmt,
+            mmd={
+                "resource_path": resource_path,
+                "motions": motion_urls,
+                "active_motion": motion_urls[0] if motion_urls else "",
+                "textures": texture_urls,
+            },
+            updated_at=_now_iso(),
+        )
+        committed = True
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - 上传失败要清理整个 bundle
+        return {"error": str(e) if isinstance(e, ValueError) else f"MMD 上传失败: {e}"}
+    finally:
+        if not committed:
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+
+    old = character.get("model3d") if isinstance(character.get("model3d"), dict) else {}
+    _delete_managed_model_assets(old)
+
+    character["model3d"] = config
+    mc.save_character(character)
+    result: dict[str, Any] = {"message": "MMD 模型上传成功", "model3d": config}
+    if not texture_urls:
+        result["warning"] = "未上传贴图；如果模型贴图丢失，请连同贴图层一起重新上传"
+    return result
 
 
 # 更新 3D 模型配置（缩放 / 相机 / 表情 / 外链 URL 等）
@@ -1696,6 +1815,9 @@ def update_character_model_config(
 
     patch = {k: v for k, v in req.model_dump(exclude_unset=True).items() if v is not None}
     merged = {**existing, **patch}
+    # mmd 是嵌套结构：只改 active_motion 时不能把 resource_path / motions 冲掉。
+    if isinstance(patch.get("mmd"), dict) and isinstance(existing.get("mmd"), dict):
+        merged["mmd"] = {**existing["mmd"], **patch["mmd"]}
     if not merged.get("url"):
         return {"error": "角色尚未配置 3D 模型，请先上传模型或提供 url"}
 
@@ -1719,7 +1841,7 @@ def delete_character_model(character_id: str | None = None, user = Depends(requi
     if not old:
         return {"message": "该角色未配置 3D 模型", "model3d": None}
 
-    removed = _delete_managed_model_file(old.get("url"))
+    removed = _delete_managed_model_assets(old)
     character.pop("model3d", None)
     mc.save_character(character)
 
@@ -1808,7 +1930,7 @@ def delete_character(req: DeleteCharacterRequest, user = Depends(require_approve
     # （否则 data/models、data/avatars 会永久堆积孤儿文件）
     leaked: list[str] = []
     model_cfg = character.get("model3d") if isinstance(character.get("model3d"), dict) else None
-    if model_cfg and not _delete_managed_model_file(model_cfg.get("url")):
+    if model_cfg and not _delete_managed_model_assets(model_cfg):
         leaked.append("3D 模型")
     if not _delete_managed_avatar_file(character.get("avatar")):
         leaked.append("头像")

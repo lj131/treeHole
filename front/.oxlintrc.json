@@ -4,6 +4,7 @@
   "env": {
     "browser": true
   },
+  "ignorePatterns": ["src/vendor/mmd/**"],
   "categories": {
     "correctness": "error"
   }

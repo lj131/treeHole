@@ -76,7 +76,7 @@ pytest -k relationship        # 按名筛选
   所以 patch 索引路径不只是"写隔离"，也是"读隔离"。
 - **作用域**：`client` / `fake_deepseek` / `disable_rag` / `admin_token` 是 session 级（整会话一个 TestClient lifespan，避免反复 start/stop lifespan 时 TTS 队列任务残留卡死）；`tmp_data_dir` / `approved_user` 是 function 级。
 - 覆盖：纯逻辑单测（query_classifier / relationship_level / memory_defaults / story_migration / self_awareness_tracking / prompt_sections / utils / **model3d**）+ API 集成（health / auth 注册登录审批 / 角色切换 / chat mock LLM / 角色访问隔离逻辑 / **3D 模型上传·配置·删除**）。
-- **3D 模型测试**：`tests/test_model3d.py`（纯函数：格式判定 / 大小限制 / 文件名净化 / clamp）+ `tests/test_model3d_api.py`（上传落盘与内容校验、非法扩展名不留残渣、超限拒绝、重复上传清旧文件、配置 clamp 与局部更新、删除清理、外链不误删、权限 403）。注意 `tmp_data_dir` 的 cwd 隔离：模型落盘路径是相对的 `data/models`，断言走 `Path("data/models")`。
+- **3D 模型测试**：`tests/test_model3d.py`（纯函数：格式判定 / MMD 资源校验与安全路径 / clamp）+ `tests/test_model3d_api.py`（VRM/glTF 上传、MMD 整包落盘与相对路径保留、非法扩展名/路径穿越不留残渣、超限拒绝、重复上传清旧 bundle、配置 clamp 与 `mmd.active_motion` 局部更新、删除清理、外链不误删、权限 403）。注意 `tmp_data_dir` 的 cwd 隔离：模型落盘路径是相对的 `data/models`，断言走 `Path("data/models")`；MMD bundle 用 `_bundle_dirs()` 列目录。
 
 #### 经理级要求（2026-10-14 起立，写测试前读）
 
@@ -454,16 +454,22 @@ Character definitions in `data/characters/{id}.json` are static (read-only after
 
 **Character ownership**: Each character JSON now has a `created_by` field (integer user ID). Built-in characters (linwan, maid, xiaomei) have no `created_by` and are visible to all users. `GET /characters` filters by owner: admins see all, regular users see built-ins + their own. `_check_character_access()` in `api.py` enforces this on write endpoints (`/character/switch`, `/character/avatar`, `/chat`, `/character/current`).
 
-### 3D 角色模型 (VRM / glTF)
+### 3D 角色模型 (VRM / glTF / MMD)
 
-角色可以绑定一个 3D 模型，前端 `CharacterPortrait3D` 会在聊天页 / 语音通话 / 桌面挂件里渲染它；未绑定或加载失败时自动降级为 2D 头像。
+角色可以绑定一个 3D 模型，前端 `CharacterPortrait3D` 会在聊天页 / 语音通话 / 桌面挂件里渲染它；未绑定或加载失败时自动降级为 2D 头像。MMD（`.pmx` / `.pmd` + 贴图 + `.vmd`）走独立的多文件上传接口。
 
-**存储**：模型文件落在 `data/models/{character_id}_{hex}.{ext}`，通过 `app.mount("/models", StaticFiles(...))` 静态托管（与 `/avatars` 同一模式）。角色 JSON 里新增 `model3d` 字段：
+**存储**：VRM/glTF 文件落在 `data/models/{character_id}_{hex}.{ext}`；MMD 整套资源落在 `data/models/{token}/`，保留上传时的相对目录（PMX 内部贴图路径依赖它）。都通过 `app.mount("/models", StaticFiles(...))` 静态托管。角色 JSON 里新增 `model3d` 字段：
 
 ```json
 "model3d": {
   "url": "/models/linwan_b8b12878.vrm",
-  "format": "vrm",              // vrm | glb | gltf
+  "format": "vrm",              // vrm | glb | gltf | pmx | pmd
+  "mmd": {                      // 仅 MMD 模型有；非 MMD 为空对象
+    "resource_path": "/models/<token>/",
+    "motions": ["/models/<token>/idle.vmd"],
+    "active_motion": "/models/<token>/idle.vmd",
+    "textures": ["/models/<token>/tex/body.png"]
+  },
   "enabled": true,
   "scale": 1.0,                 // 0.1–5
   "rotation_y": 0.0,            // -180–180
@@ -478,12 +484,14 @@ Character definitions in `data/characters/{id}.json` are static (read-only after
 }
 ```
 
-**代码位置**：`funcation/model3d.py` 是纯函数模块（无 IO / 无 FastAPI 依赖，便于单测）——负责扩展名白名单（`.vrm`/`.glb`/`.gltf`）、大小上限、文件名净化、配置归一化与 clamp、列表摘要。API 端点写在 `api/api.py`（`Model3DConfigRequest` + 4 个路由）。
+**代码位置**：`funcation/model3d.py` 是纯函数模块（无 IO / 无 FastAPI 依赖，便于单测）——负责扩展名白名单（`.vrm`/`.glb`/`.gltf`/`.pmx`/`.pmd`）、MMD 贴图/动作校验与 `safe_asset_path()`、大小上限、文件名净化、配置归一化与 clamp、列表摘要。API 端点写在 `api/api.py`（`Model3DConfigRequest` + 5 个路由，MMD 走 `POST /character/model/mmd` 的 `model` + `textures[]` + `motions[]`）。
 
 **关键设计**：
 - **先落临时文件再校验**：上传先写 `data/models/.upload_<hex>.part`，校验通过才 `os.replace` 成正式文件，非法/超限文件不会留下残渣。
 - **大小上限**：默认 64MB，环境变量 `MODEL_MAX_MB` 可覆盖（`model3d.max_model_bytes()`）。
-- **旧文件清理**：重新上传时删除上一个由本服务托管的文件；`_delete_managed_model_file()` 只处理 `/models/` 前缀且只取 basename（天然防目录穿越），外链 URL 一律不动。
+- **旧文件清理**：重新上传时删除上一个由本服务托管的文件；`_delete_managed_model_assets()` 连 MMD 贴图/动作和资源目录一起清，`_delete_managed_model_file()` 只处理 `/models/` 前缀且只取 basename（天然防目录穿越），外链 URL 一律不动。
+- **MMD 整包上传**：`validate_upload()` 只认 `.pmx/.pmd` 为合法 MMD 模型，单文件接口会直接拒绝并提示改走 `/character/model/mmd`；贴图（`.png/.jpg/.jpeg/.bmp/.tga`）与动作（`.vmd`）各自校验扩展名和大小，路径经 `safe_asset_path()` 拒绝绝对路径 / `..` / 盘符。任何一步失败都会清掉整个 bundle，不留半成品。
+- **配置局部更新要深合并**：`PATCH /character/model/config` 传 `mmd.active_motion` 时若整体替换 `mmd`，会把 `resource_path` / `motions` 冲掉；`api.py` 里对 `mmd` 做了一层浅 merge。
 - **权限**：与头像一致，走 `_load_owned_character()`（`character_id` 可选，缺省用该用户当前角色）→ `_check_character_access()`；读取只需 `require_auth`，上传/改配置/删除需要 `require_approved`。
 - **列表摘要**：`get_all_characters()` 返回精简的 `model3d: {url, format, enabled}`（未绑定为 `null`），前端用它在角色卡上显示 3D 标识。
 - **前端字段语义**：`scale` 在前端被解释为「取景远近」（`cameraPadding / scale`），因为 `ThreeScene.frameObject()` 会自动把模型框满画面，直接改 `mesh.scale` 会被自动取景抵消。

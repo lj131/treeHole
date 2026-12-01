@@ -12,10 +12,10 @@ test.describe('app smoke', () => {
     await expect(page).toHaveTitle(/TreeHole/)
 
     // HomeView 静态 hero 文案（不依赖后端）
-    await expect(page.locator('.hero-title')).toContainText('AI Test Project')
+    await expect(page.locator('.hero-title')).toContainText('树洞 treeHole')
 
     // 导航栏品牌存在
-    await expect(page.locator('.nav-brand .brand-name')).toContainText('AI Test')
+    await expect(page.locator('.nav-brand .brand-name')).toContainText('树洞')
   })
 
   test('点击「开始对话」跳转到聊天页', async ({ page }) => {

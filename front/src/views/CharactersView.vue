@@ -122,7 +122,7 @@
           <span>🧊</span> 3D 模型 · {{ modelChar?.name }}
         </h2>
         <p class="modal-tip">
-          上传 VRM / glTF-Binary 模型，聊天页与桌面挂件会自动切换为 3D 形象
+          上传 VRM / glTF 或整套 MMD（PMX/PMD + 贴图 + VMD），聊天页与桌面挂件会自动切换为 3D 形象
         </p>
 
         <div class="model-body">
@@ -154,8 +154,52 @@
                 :disabled="modelBusy"
                 @change="handleModelFileChange"
               />
-              <p v-if="modelUploading" class="model-hint">上传中...</p>
             </div>
+
+            <!-- MMD 整套资源：贴图路径写在 PMX 内部，必须一起上传并保持相对目录 -->
+            <div class="form-group">
+              <label>MMD 模型 <span class="optional">（.pmx / .pmd）</span></label>
+              <input
+                ref="mmdModelInput"
+                type="file"
+                accept=".pmx,.pmd"
+                class="file-input"
+                :disabled="modelBusy"
+                @change="onMmdModelChange"
+              />
+            </div>
+            <div class="form-group">
+              <label>MMD 贴图 <span class="optional">（可多选：.png / .jpg / .jpeg / .bmp / .tga）</span></label>
+              <input
+                ref="mmdTexturesInput"
+                type="file"
+                multiple
+                accept=".png,.jpg,.jpeg,.bmp,.tga,image/*"
+                class="file-input"
+                :disabled="modelBusy"
+              />
+            </div>
+            <div class="form-group">
+              <label>MMD 动作 <span class="optional">（可多选：.vmd，可不传）</span></label>
+              <input
+                ref="mmdMotionsInput"
+                type="file"
+                multiple
+                accept=".vmd"
+                class="file-input"
+                :disabled="modelBusy"
+              />
+            </div>
+            <button
+              class="btn-secondary mmd-upload-btn"
+              :disabled="modelBusy || !mmdModelFile"
+              @click="uploadMmdBundle"
+            >上传 MMD 整套资源</button>
+            <p v-if="modelUploading" class="model-hint">上传中...</p>
+            <p v-if="isMmdConfig" class="model-hint">
+              已绑定 MMD：{{ modelConfig?.mmd?.textures?.length || 0 }} 张贴图 ·
+              {{ modelConfig?.mmd?.motions?.length || 0 }} 个动作
+            </p>
 
             <template v-if="modelConfig">
               <div class="form-group">
@@ -193,6 +237,18 @@
                     <option v-for="e in modelExpressions" :key="e" :value="e">{{ e }}</option>
                   </select>
                 </label>
+              </div>
+              <div v-if="isMmdConfig && modelConfig?.mmd?.motions?.length" class="form-group">
+                <label>播放动作</label>
+                <select
+                  v-model="modelConfig.mmd!.active_motion"
+                  class="form-input model-select"
+                  :disabled="modelBusy"
+                >
+                  <option v-for="m in modelConfig.mmd!.motions" :key="m" :value="m">
+                    {{ m.split('/').pop() }}
+                  </option>
+                </select>
               </div>
             </template>
 
@@ -240,6 +296,7 @@ import {
   deleteCharacter,
   getCharacterModel,
   uploadCharacterModel,
+  uploadMmdCharacterModel,
   updateCharacterModelConfig,
   deleteCharacterModel,
 } from '@/api/character'
@@ -261,13 +318,26 @@ const modelError = ref('')
 const modelMaxSizeMb = ref(64)
 const modelExpressions = ref<string[]>(['neutral', 'happy', 'angry', 'sad', 'relaxed', 'surprised'])
 const modelFileInput = ref<HTMLInputElement | null>(null)
+const mmdModelInput = ref<HTMLInputElement | null>(null)
+const mmdTexturesInput = ref<HTMLInputElement | null>(null)
+const mmdMotionsInput = ref<HTMLInputElement | null>(null)
 
 const modelBusy = computed(() => modelUploading.value || modelSaving.value)
+const isMmdConfig = computed(() =>
+  modelConfig.value?.format === 'pmx' || modelConfig.value?.format === 'pmd',
+)
+/** DOM 的 files 不是响应式的，选中时手动存一份，按钮才能正确解禁。 */
+const mmdModelFile = ref<File | null>(null)
+
+function onMmdModelChange(e: Event) {
+  mmdModelFile.value = (e.target as HTMLInputElement).files?.[0] ?? null
+}
 
 async function openModel(char: CharacterBrief) {
   modelChar.value = char
   modelConfig.value = null
   modelError.value = ''
+  mmdModelFile.value = null
   showModel.value = true
   try {
     const res = await getCharacterModel(char.id)
@@ -287,6 +357,7 @@ function closeModel() {
   modelChar.value = null
   modelConfig.value = null
   modelError.value = ''
+  mmdModelFile.value = null
 }
 
 async function handleModelFileChange(e: Event) {
@@ -307,6 +378,25 @@ async function handleModelFileChange(e: Event) {
   }
 }
 
+async function uploadMmdBundle() {
+  const model = mmdModelFile.value
+  if (!model || !modelChar.value) return
+  modelError.value = ''
+  modelUploading.value = true
+  try {
+    const textures = Array.from(mmdTexturesInput.value?.files ?? [])
+    const motions = Array.from(mmdMotionsInput.value?.files ?? [])
+    const res = await uploadMmdCharacterModel(model, textures, motions, modelChar.value.id)
+    modelConfig.value = res.model3d
+    if (res.warning) modelError.value = res.warning
+    await loadCharacters()
+  } catch (err: unknown) {
+    modelError.value = errorMessage(err, 'MMD 上传失败')
+  } finally {
+    modelUploading.value = false
+  }
+}
+
 async function saveModelConfig() {
   if (!modelConfig.value || !modelChar.value) return
   modelError.value = ''
@@ -319,6 +409,7 @@ async function saveModelConfig() {
         rotation_y: modelConfig.value.rotation_y,
         auto_rotate: modelConfig.value.auto_rotate,
         default_expression: modelConfig.value.default_expression,
+        ...(isMmdConfig.value ? { mmd: modelConfig.value.mmd } : {}),
       },
       modelChar.value.id,
     )
@@ -958,6 +1049,10 @@ onMounted(loadCharacters)
   margin: 6px 0 0;
   font-size: 0.78rem;
   color: #c4b5fd;
+}
+.mmd-upload-btn {
+  width: 100%;
+  margin-top: 2px;
 }
 .btn-danger {
   padding: 10px 18px;

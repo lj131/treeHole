@@ -7,15 +7,27 @@ export interface Character {
   avatar?: string
   /** @deprecated 旧字段，仅作兼容；新代码读 model3d */
   vrm_model?: string
-  /** 3D 模型配置（VRM / glTF），未配置时为 null */
+  /** 3D 模型配置（VRM / glTF / MMD），未配置时为 null */
   model3d?: Model3DConfig | null
   created_by?: number
+}
+
+/** MMD 附属资源（PMX/PMD 使用；贴图路径写在模型内部，必须按相对路径取） */
+export interface MmdAssets {
+  /** 资源目录，形如 /models/{token}/，传给 MMDLoader.setResourcePath */
+  resource_path?: string
+  /** 可用动作列表 */
+  motions?: string[]
+  /** 当前播放的动作；空表示不播放 VMD */
+  active_motion?: string
+  /** 已上传的贴图（用于界面展示 / 删除清理） */
+  textures?: string[]
 }
 
 /** 3D 模型配置（后端角色 JSON 的 model3d 字段） */
 export interface Model3DConfig {
   url: string
-  format: 'vrm' | 'glb' | 'gltf' | string
+  format: 'vrm' | 'glb' | 'gltf' | 'pmx' | 'pmd' | string
   enabled?: boolean
   /** 模型缩放，0.1–5 */
   scale?: number
@@ -32,6 +44,8 @@ export interface Model3DConfig {
   default_expression?: string
   auto_rotate?: boolean
   background?: string
+  /** MMD 资源；非 MMD 模型通常为空对象 */
+  mmd?: MmdAssets
   updated_at?: string
 }
 
@@ -64,6 +78,7 @@ export interface Model3DConfigPatch {
   default_expression?: string
   auto_rotate?: boolean
   background?: string
+  mmd?: MmdAssets
 }
 
 export interface User {

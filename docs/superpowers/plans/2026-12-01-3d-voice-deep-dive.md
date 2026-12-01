@@ -170,3 +170,46 @@
 4. 数据与向量索引**还原/对齐**（E2E 会写真实开发库）
 5. 同步 `CLAUDE.md`（改到哪一层同步哪一层）
 6. 更新推进文档 + 写记忆日志
+
+---
+
+## 七、MMD 完整兼容（用户追加，2026-12-01）
+
+用户原话：「开始实现兼容操作，我需要完整的功能MMD得」。原方案只讨论 VRM 表现力，
+这里补一条独立交付线：让 `.pmx` / `.pmd` + 贴图 + `.vmd` 在本项目里跑完整链路，
+而不是只能显示个壳。
+
+**后端**
+- `model3d.py`：扩展名白名单加入 `.pmx` / `.pmd`；新增 `validate_mmd_asset()`、
+  `safe_asset_path()`、`_normalize_mmd()`；`model3d.mmd` 成为配置的一部分。
+- `api.py`：新增 `POST /character/model/mmd`（`model` + `textures[]` + `motions[]`）；
+  整套资源落在 `data/models/{token}/` 并保留相对目录；任何一步失败清整个 bundle。
+  单文件 `/character/model` 明确拒绝 MMD，避免生成没有资源路径的半成品配置。
+  `_delete_managed_model_assets()` 连贴图/动作/目录一起清；配置局部更新对 `mmd` 深合并。
+- 测试：纯函数 + API 两层覆盖整包落盘、路径穿越拒绝、非法资源清理、旧 bundle 清理、
+  `active_motion` 切换与非法值回退。
+
+**前端**
+- three 0.185 已移除内置 MMDLoader，vendor 一份 0.169 原版实现到 `src/vendor/mmd/`
+  （只改 import 路径，不动算法）；`.oxlintrc.json` 忽略该目录的第三方源码。
+- `MmdAvatar.vue` 暴露与 `VRMAvatar` 相同的方法集，`CharacterPortrait3D` 按 format 切换，
+  上层 Chat / VoiceCallModal / 桌面挂件的 cue、朗读、注视链路无需改动。
+- morph target 承担表情 / 眨眼 / 嘴型（日文名优先，英文别名兜底）；VMD 用
+  `AnimationMixer` 循环播放；骨骼偏移每帧撤销，避免非动画骨骼漂移。
+- `CharactersView` 配置弹窗新增模型 / 贴图 / 动作三组文件选择和 active motion 下拉。
+
+**踩坑（实测）**
+1. `resource_path` / `active_motion` 是后端相对路径，必须过 `toModelUrl()` 补 API base；
+   直接喂给 MMDLoader 会打到 Vite 的 5173，VMD 拿到 HTML 报 magic 错误。
+2. three 0.169 的 MMDLoader **没有** `loadAnimationAsync`，只有回调式 `loadAnimation`。
+3. MMDToonMaterial 在 three 0.185 下几何正常但整块不渲染；换成 `MeshLambertMaterial`
+   并统一 `DoubleSide`（MMD 面序与 glTF 不同）后正常。
+4. 验收素材最初用坏 PNG + 退化三角形，导致误判成材质问题；生成测试 fixture 时必须
+   自检 PNG 可解码、索引非退化。
+
+**验收**
+- 后端全量双环境绿；前端 type-check / lint:ci / 238 vitest / build 绿；
+  chromium E2E 3 passed / 9 skipped（无后端按约定跳过）。
+- 真浏览器：PMD 模型 + 贴图 + VMD 在角色页与聊天页均可见无报错；
+  间隔 450ms 两帧差异 17860 px（动作确实在播）。证据：
+  `D:/mmmy/3d-verify/mmd-{canvas,modal,chat,frame2}.png` + `mmd-report.json`。

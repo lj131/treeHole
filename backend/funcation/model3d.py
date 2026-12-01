@@ -1,4 +1,4 @@
-"""3D 角色模型（VRM / glTF）支持：文件校验 + 配置归一化。
+"""3D 角色模型（VRM / glTF / MMD）支持：文件校验 + 配置归一化。
 
 设计原则：
 - 本模块只做**纯函数**逻辑（无 IO、无 FastAPI 依赖），便于单测。
@@ -25,7 +25,19 @@ EXTENSION_FORMAT_MAP: dict[str, str] = {
     ".vrm": "vrm",
     ".glb": "glb",
     ".gltf": "gltf",
+    ".pmd": "pmd",
+    ".pmx": "pmx",
 }
+
+#: MMD 附属资源。模型本体走 `validate_upload`，贴图 / VMD 动作走各自校验。
+MMD_TEXTURE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".bmp", ".tga"}
+)
+MMD_MOTION_EXTENSIONS: frozenset[str] = frozenset({".vmd"})
+
+
+def is_mmd_format(fmt: str | None) -> bool:
+    return (fmt or "").lower() in ("pmd", "pmx")
 
 #: 允许的 MIME（浏览器上传时可能给的不一致，仅作参考，主校验走扩展名）
 ALLOWED_CONTENT_TYPES: set[str] = {
@@ -90,6 +102,18 @@ def detect_format(filename: str | None) -> str | None:
     return EXTENSION_FORMAT_MAP.get(ext)
 
 
+def _check_file_size(size_bytes: int | None, label: str) -> None:
+    if size_bytes is None:
+        raise ValueError(f"无法读取{label}大小")
+    if size_bytes <= 0:
+        raise ValueError(f"{label}为空")
+    limit = max_model_bytes()
+    if size_bytes > limit:
+        raise ValueError(
+            f"{label}过大（{size_bytes / 1024 / 1024:.1f}MB），上限 {limit / 1024 / 1024:.0f}MB"
+        )
+
+
 def validate_upload(filename: str | None, size_bytes: int | None) -> tuple[str, str]:
     """校验上传的模型文件。
 
@@ -103,16 +127,44 @@ def validate_upload(filename: str | None, size_bytes: int | None) -> tuple[str, 
         allowed = "/".join(sorted(e.lstrip(".") for e in EXTENSION_FORMAT_MAP))
         raise ValueError(f"不支持的模型格式: {ext or filename}，仅支持 {allowed}")
 
-    if size_bytes is None:
-        raise ValueError("无法读取文件大小")
-    if size_bytes <= 0:
-        raise ValueError("模型文件为空")
-    limit = max_model_bytes()
-    if size_bytes > limit:
-        raise ValueError(
-            f"模型文件过大（{size_bytes / 1024 / 1024:.1f}MB），上限 {limit / 1024 / 1024:.0f}MB"
-        )
+    _check_file_size(size_bytes, "模型文件")
     return ext, fmt
+
+
+def validate_mmd_asset(filename: str | None, size_bytes: int | None, kind: str) -> str:
+    """校验 MMD 贴图 / VMD 动作，返回小写扩展名。"""
+    labels = {"texture": "贴图", "motion": "动作"}
+    if kind not in labels:
+        raise ValueError(f"未知的 MMD 资源类型: {kind}")
+    label = labels[kind]
+    if not filename:
+        raise ValueError(f"缺少{label}文件名")
+    ext = os.path.splitext(filename.strip().lower())[1]
+    allowed = MMD_TEXTURE_EXTENSIONS if kind == "texture" else MMD_MOTION_EXTENSIONS
+    if ext not in allowed:
+        names = "/".join(sorted(e.lstrip(".") for e in allowed))
+        raise ValueError(f"不支持的{label}格式: {ext or filename}，仅支持 {names}")
+    _check_file_size(size_bytes, label)
+    return ext
+
+
+def safe_asset_path(filename: str) -> str:
+    """把上传文件名归一成安全的相对路径（MMD 内部贴图可能带子目录）。
+
+    拒绝绝对路径、`..` 和盘符；保留 Unicode 文件名和目录层级。
+    """
+    raw = (filename or "").replace("\\", "/").strip()
+    if not raw or raw.startswith("/") or ":" in raw:
+        raise ValueError(f"非法资源路径: {filename!r}")
+    parts: list[str] = []
+    for part in raw.split("/"):
+        if not part or part in (".", ".."):
+            raise ValueError(f"非法资源路径: {filename!r}")
+        safe = "".join(c for c in part if c not in '\\/:*?"<>|').strip()
+        if not safe or safe in (".", ".."):
+            raise ValueError(f"非法资源路径: {filename!r}")
+        parts.append(safe)
+    return "/".join(parts)
 
 
 def build_model_filename(character_id: str, ext: str, token: str) -> str:
@@ -148,6 +200,45 @@ def _normalize_expression(raw: Any) -> str:
     return "neutral"
 
 
+def _normalize_asset_urls(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if (
+            isinstance(item, str)
+            and item.startswith("/models/")
+            and ".." not in item
+            and item not in out
+        ):
+            out.append(item)
+    return out
+
+
+def _normalize_mmd(raw: Any) -> dict[str, Any]:
+    """归一化 MMD 附属资源；非 MMD 模型返回空字典也无妨。"""
+    if not isinstance(raw, dict):
+        return {}
+    resource_path = raw.get("resource_path")
+    if not (
+        isinstance(resource_path, str)
+        and resource_path.startswith("/models/")
+        and ".." not in resource_path
+    ):
+        resource_path = ""
+
+    motions = _normalize_asset_urls(raw.get("motions"))
+    active = raw.get("active_motion")
+    if not isinstance(active, str) or active not in motions:
+        active = motions[0] if motions else ""
+    return {
+        "resource_path": resource_path,
+        "motions": motions,
+        "active_motion": active,
+        "textures": _normalize_asset_urls(raw.get("textures")),
+    }
+
+
 def build_default_config(url: str, fmt: str, **overrides: Any) -> dict[str, Any]:
     """构造一份完整的默认 model3d 配置。"""
     config: dict[str, Any] = {
@@ -163,6 +254,7 @@ def build_default_config(url: str, fmt: str, **overrides: Any) -> dict[str, Any]
         "default_expression": "neutral",
         "auto_rotate": False,
         "background": "transparent",
+        "mmd": _normalize_mmd(overrides.get("mmd")),
     }
     config.update({k: v for k, v in overrides.items() if v is not None})
     return normalize_config(config)
@@ -194,6 +286,7 @@ def normalize_config(raw: Any, base: dict[str, Any] | None = None) -> dict[str, 
         "position": _normalize_position(merged.get("position")),
         "default_expression": _normalize_expression(merged.get("default_expression")),
         "auto_rotate": bool(merged.get("auto_rotate", False)),
+        "mmd": _normalize_mmd(merged.get("mmd")),
     }
 
     for key, (low, high, default) in NUMERIC_RANGES.items():

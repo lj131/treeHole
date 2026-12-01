@@ -76,6 +76,26 @@ def _avatar_files():
     return sorted(p.name for p in d.iterdir() if p.is_file() and not p.name.startswith("."))
 
 
+def _bundle_dirs():
+    """data/models 下的 MMD 资源目录（token 文件夹，不是散装模型文件）。"""
+    d = Path("data/models")
+    if not d.exists():
+        return []
+    return sorted(p.name for p in d.iterdir() if p.is_dir() and not p.name.startswith("."))
+
+
+def _upload_mmd(client, headers, model=("avatar.pmx", b"PMX" * 64),
+                textures=None, motions=None, char_id=CHAR_ID):
+    files = [("model", model)]
+    files += [("textures", t) for t in (textures or [])]
+    files += [("motions", m) for m in (motions or [])]
+    return client.post(
+        f"/character/model/mmd?character_id={char_id}",
+        files=files,
+        headers=headers,
+    )
+
+
 def _make_owned_character(user_id: int, char_id: str = "char_owned"):
     """直接落盘一个「属于该用户」的角色（避开 AI 生成角色这条 LLM 路径）。"""
     data = {
@@ -201,6 +221,19 @@ def test_reupload_replaces_and_cleans_old_file(client, tmp_data_dir, auth):
     assert Path("data/models", files[0]).read_bytes() == b"b" * 100
 
 
+def test_single_upload_rejects_mmd_with_hint(client, tmp_data_dir, auth):
+    """MMD 必须有 bundle，单文件上传不能生成半成品配置。"""
+    r = client.post(
+        f"/character/model?character_id={CHAR_ID}",
+        files={"file": ("avatar.pmx", b"x" * 128, "application/octet-stream")},
+        headers=auth,
+    )
+    assert r.status_code == 200, r.text
+    assert "/character/model/mmd" in r.json()["error"]
+    assert _model_files() == []
+    assert _bundle_dirs() == []
+
+
 def test_upload_requires_approved(client, tmp_data_dir):
     """pending 用户（未审批）不能上传模型。"""
     name = _unique()
@@ -212,6 +245,135 @@ def test_upload_requires_approved(client, tmp_data_dir):
         files={"file": ("a.vrm", b"z" * 10, "application/octet-stream")},
         headers={"Authorization": f"Bearer {token}"},
     )
+    assert r.status_code == 403, r.text
+
+
+# ---------- MMD 多文件上传 ----------
+
+def test_upload_mmd_bundle_keeps_relative_asset_paths(client, tmp_data_dir, auth):
+    """贴图子目录不能被拍平：PMX 内部引用的是相对路径。"""
+    r = _upload_mmd(
+        client, auth,
+        textures=[
+            ("tex/body.png", b"\x89PNG" + b"t" * 64, "image/png"),
+            ("face.jpg", b"\xff\xd8" + b"f" * 64, "image/jpeg"),
+        ],
+        motions=[("idle.vmd", b"VMD" * 32, "application/octet-stream")],
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    cfg = body["model3d"]
+    assert body["message"] == "MMD 模型上传成功"
+    assert cfg["format"] == "pmx"
+    assert cfg["url"].endswith(".pmx")
+    assert cfg["mmd"]["resource_path"].startswith("/models/")
+    assert cfg["mmd"]["resource_path"].endswith("/")
+    assert cfg["mmd"]["textures"] == [
+        f"{cfg['mmd']['resource_path']}tex/body.png",
+        f"{cfg['mmd']['resource_path']}face.jpg",
+    ]
+    assert cfg["mmd"]["motions"] == [f"{cfg['mmd']['resource_path']}idle.vmd"]
+    assert cfg["mmd"]["active_motion"] == cfg["mmd"]["motions"][0]
+    assert "warning" not in body
+
+    token = cfg["mmd"]["resource_path"].strip("/").split("/")[-1]
+    bundle = Path("data/models", token)
+    assert (bundle / "tex" / "body.png").read_bytes() == b"\x89PNG" + b"t" * 64
+    assert (bundle / "idle.vmd").read_bytes() == b"VMD" * 32
+    assert (bundle / os.path.basename(cfg["url"])).exists()
+
+    got = client.get(f"/character/model?character_id={CHAR_ID}", headers=auth).json()
+    assert got["model3d"]["mmd"] == cfg["mmd"]
+
+
+def test_upload_mmd_without_textures_returns_warning(client, tmp_data_dir, auth):
+    r = _upload_mmd(client, auth)
+    assert r.status_code == 200, r.text
+    assert "贴图" in r.json()["warning"]
+    assert r.json()["model3d"]["mmd"]["motions"] == []
+
+
+def test_upload_mmd_accepts_pmd(client, tmp_data_dir, auth):
+    r = _upload_mmd(client, auth, model=("old.pmd", b"PMD" * 16))
+    assert r.status_code == 200, r.text
+    assert r.json()["model3d"]["format"] == "pmd"
+
+
+def test_upload_mmd_rejects_non_mmd_model(client, tmp_data_dir, auth):
+    r = _upload_mmd(client, auth, model=("avatar.vrm", b"x" * 128))
+    assert r.status_code == 200, r.text
+    assert "仅支持" in r.json()["error"]
+    assert _bundle_dirs() == []
+    assert "model3d" not in _char_json()
+
+
+def test_upload_mmd_rejects_bad_texture_and_cleans_bundle(client, tmp_data_dir, auth):
+    r = _upload_mmd(
+        client, auth,
+        textures=[("evil.exe", b"MZ" * 32, "application/octet-stream")],
+    )
+    assert r.status_code == 200, r.text
+    assert "贴图格式" in r.json()["error"]
+    assert _bundle_dirs() == []
+    assert "model3d" not in _char_json()
+
+
+def test_upload_mmd_rejects_bad_motion_and_cleans_bundle(client, tmp_data_dir, auth):
+    r = _upload_mmd(client, auth, motions=[("dance.txt", b"nope" * 8)])
+    assert r.status_code == 200, r.text
+    assert "动作格式" in r.json()["error"]
+    assert _bundle_dirs() == []
+
+
+def test_upload_mmd_rejects_path_traversal(client, tmp_data_dir, auth):
+    r = _upload_mmd(client, auth, textures=[("../escape.png", b"x" * 32, "image/png")])
+    assert r.status_code == 200, r.text
+    assert "非法资源路径" in r.json()["error"]
+    assert _bundle_dirs() == []
+    assert not (Path("data") / "escape.png").exists()
+    assert not Path("escape.png").exists()
+
+
+def test_upload_mmd_replaces_old_model_and_bundle(client, tmp_data_dir, auth):
+    first = client.post(
+        f"/character/model?character_id={CHAR_ID}",
+        files={"file": ("a.vrm", b"a" * 100, "application/octet-stream")},
+        headers=auth,
+    ).json()["model3d"]["url"]
+
+    r = _upload_mmd(client, auth, textures=[("body.png", b"p" * 32, "image/png")])
+    assert r.status_code == 200, r.text
+    cfg = r.json()["model3d"]
+
+    assert os.path.basename(first) not in _model_files()
+    assert len(_bundle_dirs()) == 1
+    assert cfg["mmd"]["resource_path"].strip("/").split("/")[-1] == _bundle_dirs()[0]
+    assert len(_model_files()) == 0, "MMD 模型本体在 bundle 里，不应散落在 data/models 根"
+
+
+def test_delete_mmd_removes_bundle(client, tmp_data_dir, auth):
+    r = _upload_mmd(
+        client, auth,
+        textures=[("body.png", b"p" * 32, "image/png")],
+        motions=[("idle.vmd", b"v" * 32)],
+    )
+    assert r.status_code == 200, r.text
+    assert len(_bundle_dirs()) == 1
+
+    deleted = client.delete(f"/character/model?character_id={CHAR_ID}", headers=auth)
+    assert deleted.status_code == 200, deleted.text
+    assert "warning" not in deleted.json()
+    assert _bundle_dirs() == []
+    assert client.get(f"/character/model?character_id={CHAR_ID}",
+                      headers=auth).json()["model3d"] is None
+
+
+def test_upload_mmd_requires_approved(client, tmp_data_dir):
+    name = _unique()
+    client.post("/auth/register", json={"username": name, "password": "pass1234"})
+    token = client.post("/auth/login",
+                        json={"username": name, "password": "pass1234"}).json()["token"]
+    r = _upload_mmd(client, {"Authorization": f"Bearer {token}"})
     assert r.status_code == 403, r.text
 
 
@@ -259,6 +421,39 @@ def test_config_clamps_and_persists(client, tmp_data_dir, auth):
     assert _char_json()["model3d"]["scale"] == 5.0
     assert client.get(f"/character/model?character_id={CHAR_ID}",
                       headers=auth).json()["model3d"]["scale"] == 5.0
+
+
+def test_config_can_switch_active_motion(client, tmp_data_dir, auth):
+    r = _upload_mmd(
+        client, auth,
+        motions=[("idle.vmd", b"i" * 32), ("dance.vmd", b"d" * 32)],
+    )
+    assert r.status_code == 200, r.text
+    motions = r.json()["model3d"]["mmd"]["motions"]
+    assert len(motions) == 2
+
+    r = client.post(
+        f"/character/model/config?character_id={CHAR_ID}",
+        json={"mmd": {"active_motion": motions[1]}},
+        headers=auth,
+    )
+    assert r.status_code == 200, r.text
+    mmd = r.json()["model3d"]["mmd"]
+    assert mmd["active_motion"] == motions[1]
+    assert mmd["resource_path"].startswith("/models/")
+    assert _char_json()["model3d"]["mmd"]["active_motion"] == motions[1]
+
+
+def test_config_rejects_unknown_active_motion(client, tmp_data_dir, auth):
+    r = _upload_mmd(client, auth, motions=[("idle.vmd", b"i" * 32)])
+    motions = r.json()["model3d"]["mmd"]["motions"]
+    r = client.post(
+        f"/character/model/config?character_id={CHAR_ID}",
+        json={"mmd": {"active_motion": "/models/evil.vmd"}},
+        headers=auth,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["model3d"]["mmd"]["active_motion"] == motions[0]
 
 
 def test_config_partial_update_keeps_other_fields(client, tmp_data_dir, auth):
