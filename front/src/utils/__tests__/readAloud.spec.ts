@@ -34,6 +34,11 @@ describe('cleanTextForSpeech', () => {
     expect(cleanTextForSpeech('看图 ![照片](https://x.com/a.png) 好看')).toBe('看图 好看')
   })
 
+  it('括号动作不念（交给 3D 演），词表外括号保留', () => {
+    expect(cleanTextForSpeech('（抬了下眼）来了？')).toBe('来了？')
+    expect(cleanTextForSpeech('（陌生动作）来了？')).toBe('（陌生动作）来了？')
+  })
+
   it('表情符号不念', () => {
     expect(cleanTextForSpeech('好开心 😊🎉')).toBe('好开心')
   })

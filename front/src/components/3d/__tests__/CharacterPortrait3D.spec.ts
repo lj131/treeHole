@@ -21,6 +21,12 @@ describe('CharacterPortrait3D 降级与配置解析', () => {
     expect(w.find('.static-img').attributes('src')).toContain('/avatars/linwan.jpg')
   })
 
+  it('降级模式下 playCue 仍可安全调用（不挂载 3D 时 no-op）', () => {
+    const w = mount(CharacterPortrait3D, { props: { characterId: 'linwan' } })
+    const vm = w.vm as unknown as { playCue: (kind: 'smile') => void }
+    expect(() => vm.playCue('smile')).not.toThrow()
+  })
+
   it('无头像时显示名字首字', () => {
     const w = mount(CharacterPortrait3D, {
       props: { characterId: 'x', characterName: '小梅', avatar: '' },

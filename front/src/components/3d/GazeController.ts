@@ -74,6 +74,9 @@ export class GazeController {
   private inputFocused = false
   private isThinking = false
 
+  /** 动作提示临时注视偏移（世界单位）；null = 不覆盖正常注视 */
+  private cueOffset: THREE.Vector3 | null = null
+
   // 相机前方基准点缓存
   private cameraForwardBase = new THREE.Vector3()
 
@@ -120,6 +123,11 @@ export class GazeController {
     this.isThinking = thinking
   }
 
+  /** 动作提示：在算出的注视目标上叠一个临时偏移；传 null 恢复 */
+  setCueOffset(offset: THREE.Vector3 | null): void {
+    this.cueOffset = offset ? offset.clone() : null
+  }
+
   /** 设置渲染区域尺寸 */
   setRendererSize(_width: number, _height: number): void {
     // 保留接口，当前不需要
@@ -140,6 +148,7 @@ export class GazeController {
 
     this.determineMode(cappedDelta)
     this.calculateTargetPosition()
+    if (this.cueOffset) this.targetLookPos.add(this.cueOffset)
     this.updateMicroSaccade(cappedDelta)
     this.smoothLookPosition(cappedDelta)
     this.applyTremor(cappedDelta)

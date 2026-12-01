@@ -153,6 +153,16 @@ dist-electron/                 # 构建后的 Electron 代码
 段间**不加分隔符** —— 后端只在句末标点断，直接拼回去就是原文；加空格/换行会让 TTS
 念出奇怪停顿。`speakingIndex` 记的是**整轮第一条**的下标，不是被点的那条。
 
+**括号动作 → 3D 表演（A1，2026-12-01）**：LLM 已经在写「（别过头）」这类舞台提示，
+以前只是文字、TTS 还会念出来。现在：
+- `utils/avatarCue.ts` 用**封闭词表**解析中文全角括号，词表外的括号原样保留；
+- `utils/avatarCuePlayer.ts` 把多个动作按顺序错开排期，返回取消函数；
+- `VRMAvatar.playCue()` 临时覆盖表情 / 视线 / 头颈 1.1s，sin 包络淡入淡出，
+  **和 idle 互斥**；优先级是点击反应 > 动作提示 > 基础表情；
+- `Chat.vue` 在 `loading` 下降沿和归来问候时触发，`VoiceCallModal` 在 `response` 时触发；
+- `cleanTextForSpeech()` 剥掉已识别动作词，TTS 不再念「抬了下眼」。
+降级成静态头像时 `playCue()` 是 safe no-op，别让 3D 不可用影响聊天。
+
 同一轮里的**桌面通知**也用 `burstText()` 拼整轮再发（`chatStore._finishStream()`）——
 只取最后一条 assistant 会变成"这回够详细了吧？"这种尾巴通知。
 按钮的 `▶ / ⋯ / ■` 和 `title` **全部**按 `burstStartIndex()` 判断，

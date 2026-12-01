@@ -5,6 +5,8 @@
  * 链接会念出一长串 URL，代码块会把变量名一个个念出来。
  */
 
+import { stripAvatarCues } from '@/utils/avatarCue'
+
 /**
  * 单次合成的文本上限。
  * **必须与后端 `funcation/voice_pack.MAX_SYNTH_CHARS` 保持一致** ——
@@ -27,7 +29,7 @@ const VARIATION_SELECTOR_RE = /\uFE0F/gu
 /**
  * 把 Markdown 回复清洗成适合朗读的纯文本。
  *
- * 顺序有讲究：代码块 → 行内代码 → 图片 → 链接 → 块级标记 → 强调 → 收尾残留。
+ * 顺序有讲究：代码块 → 行内代码 → 动作提示 → 图片 → 链接 → 块级标记 → 强调 → 收尾残留。
  * 反过来的话，链接里的 `_` 会被当成强调符号先吃掉一半。
  */
 export function cleanTextForSpeech(raw: string): string {
@@ -37,6 +39,9 @@ export function cleanTextForSpeech(raw: string): string {
   // 代码块整段不念（念代码没有意义），行内代码只去反引号、保留内容
   text = text.replace(/```[\s\S]*?```/g, ' ')
   text = text.replace(/`([^`]*)`/g, '$1')
+
+  // 括号动作是给 3D 演的，不是给 TTS 念的（词表外的括号原样保留）
+  text = stripAvatarCues(text)
 
   // 图片整段不念；链接只保留可读文字
   text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')

@@ -33,6 +33,7 @@
         <!-- 通话主角：浮出式大立绘（无深色框，头顶贴着拖动条下沿） -->
         <div class="modal-header-compact">
           <CharacterPortrait3D
+            ref="callPortrait"
             class="portrait-stage-3d"
             :character-id="character?.id || store.currentCharacterId || 'default'"
             :character-name="character?.name || store.characterName"
@@ -150,6 +151,7 @@ import {
 } from '@/services/webrtcService'
 import type { Character } from '@/types/api'
 import CharacterPortrait3D from '@/components/3d/CharacterPortrait3D.vue'
+import { scheduleAvatarCues, type AvatarCueHandle } from '@/utils/avatarCuePlayer'
 
 interface Props {
   character?: Partial<Character> | null
@@ -201,6 +203,15 @@ const emit = defineEmits(['close'])
 
 const store = useChatStore()
 const voiceCallStore = useVoiceCallStore()
+
+// 通话里的括号动作同样交给 3D 演（和聊天页共用排期逻辑）
+const callPortrait = ref<AvatarCueHandle | null>(null)
+let cancelCues: (() => void) | null = null
+
+function playCuesForText(text: string): void {
+  cancelCues?.()
+  cancelCues = scheduleAvatarCues(text, () => callPortrait.value)
+}
 
 /**
  * 沉浸模式（2026-11-18）：3D 角色铺满整页通话，而不是挤在 280px 小窗里。
@@ -379,6 +390,7 @@ function setupMessageHandler() {
       isAiThinking.value = false
       if (message.text) {
         addTranscript('assistant', message.text)
+        playCuesForText(message.text)
         // 同步到主聊天界面
         store.refreshAll()
       }
@@ -539,6 +551,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   clearInterval(interval)
+  cancelCues?.()
+  cancelCues = null
   stopRecognition()
   window.removeEventListener('resize', onResize)
   if (voiceCallStore.isCalling) {

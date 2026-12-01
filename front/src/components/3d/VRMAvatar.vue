@@ -34,6 +34,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRM, VRMUtils } from '@pixiv/three-vrm';
 import ThreeScene from './ThreeScene.vue';
 import type { Framing } from '@/utils/avatar3d';
+import type { AvatarCueKind } from '@/utils/avatarCue';
 import { lipSyncEngine } from './LipSyncEngine';
 import { gazeController } from './GazeController';
 
@@ -382,6 +383,71 @@ const BASE_EXPRESSIONS: AvatarExpression[] = [
   'relaxed',
 ];
 
+/**
+ * 括号动作 → 临时表演参数（2026-12-01）。
+ * 头颈和注视都用 sin 包络淡入淡出，避免"啪"地跳一下。
+ */
+interface CueSpec {
+  expression?: { name: Exclude<AvatarExpression, 'neutral'>; weight: number }
+  yaw: number
+  pitch: number
+  gazeX: number
+  gazeY: number
+}
+const CUE_DURATION_MS = 1100;
+const CUE_SPECS: Record<AvatarCueKind, CueSpec> = {
+  'gaze-up': { yaw: 0, pitch: -0.07, gazeX: 0, gazeY: 0.16 },
+  'gaze-away': { yaw: 0.22, pitch: 0, gazeX: 0.32, gazeY: 0 },
+  'gaze-down': { yaw: 0, pitch: 0.11, gazeX: 0, gazeY: -0.18 },
+  smile: { expression: { name: 'happy', weight: 0.8 }, yaw: 0, pitch: 0, gazeX: 0, gazeY: 0 },
+  sigh: { expression: { name: 'relaxed', weight: 0.45 }, yaw: -0.06, pitch: 0.04, gazeX: -0.08, gazeY: -0.05 },
+  nod: { yaw: 0, pitch: 0.13, gazeX: 0, gazeY: 0 },
+};
+
+interface ActiveCue { kind: AvatarCueKind; startedAt: number }
+let activeCue: ActiveCue | null = null;
+let cueExpression: CueSpec['expression'] | null = null;
+
+function clearCue(): void {
+  activeCue = null;
+  cueExpression = null;
+  gazeController.setCueOffset(null);
+}
+
+/** 供 UI 调用：临时覆盖表情 / 视线 / 头颈，和 idle 互斥 */
+function playCue(kind: AvatarCueKind): void {
+  const spec = CUE_SPECS[kind];
+  activeCue = { kind, startedAt: performance.now() };
+  cueExpression = spec.expression ?? null;
+  if (gazeInitialized) {
+    gazeController.setCueOffset(new THREE.Vector3(spec.gazeX, spec.gazeY, 0));
+  }
+}
+
+function applyCuePose(): void {
+  if (!activeCue) return;
+  const elapsed = performance.now() - activeCue.startedAt;
+  if (elapsed >= CUE_DURATION_MS) {
+    clearCue();
+    return;
+  }
+  const env = Math.sin(Math.PI * (elapsed / CUE_DURATION_MS));
+  const spec = CUE_SPECS[activeCue.kind];
+  const humanoid = vrm?.humanoid;
+  if (!humanoid) return;
+
+  const head = humanoid.getNormalizedBoneNode('head');
+  if (head) {
+    head.rotation.y += spec.yaw * env;
+    head.rotation.x += spec.pitch * env;
+  }
+  const neck = humanoid.getNormalizedBoneNode('neck');
+  if (neck) {
+    neck.rotation.y += spec.yaw * 0.35 * env;
+    neck.rotation.x += spec.pitch * 0.3 * env;
+  }
+}
+
 const onSceneReady = (readyScene: THREE.Scene) => {
   scene = readyScene;
   if (props.modelUrl) {
@@ -726,6 +792,7 @@ const updateIdleAnimation = (delta: number) => {
 
   updateHandGestures(delta);
   updateAudioBodyAnimation(delta);
+  applyCuePose();
   updateBlink(delta);
   updateMicroExpressions(delta);
   smoothExpressions();
@@ -1026,16 +1093,23 @@ const smoothExpressions = () => {
 const applyCurrentExpressions = () => {
   if (!vrm?.expressionManager) return;
 
-  const overridden = reactionExpression?.name;
+  // 点击反应 > 动作提示 > 基础表情。三者不能叠在同一张脸上。
+  const reactionName = reactionExpression?.name;
+  const cueName = !reactionName ? cueExpression?.name : undefined;
+  const overridden = reactionName ?? cueName;
 
   for (const name of BASE_EXPRESSIONS) {
-    if (name === overridden) {
+    if (name === reactionName) {
       setExpression(name, reactionExpression?.weight ?? 0);
       continue;
     }
-    // 反应期间把其它基础表情压下去，避免两张脸叠在一起
+    if (name === cueName) {
+      setExpression(name, cueExpression?.weight ?? 0);
+      continue;
+    }
+    // 反应 / 动作提示期间把其它基础表情压下去，避免两张脸叠在一起
     const weight = currentExpressionWeights[name] ?? 0;
-    setExpression(name, reactionExpression ? weight * 0.15 : weight);
+    setExpression(name, overridden ? weight * 0.15 : weight);
   }
 };
 
@@ -1239,6 +1313,9 @@ defineExpose({
   },
   setExpression: setAvatarExpression,
   getExpression: () => activeExpression,
+  /** 括号动作驱动的临时表演（Chat / VoiceCallModal 都走这里） */
+  playCue,
+  getActiveCue: () => activeCue?.kind ?? null,
   updateGazePosition: (x: number, y: number) => {
     gazeController.updateMousePosition(x, y);
     // 同一份鼠标位置顺带驱动上半身跟随（眼珠子动、身体不动会很怪）
@@ -1255,6 +1332,7 @@ defineExpose({
   },
   getGazeMode: () => gazeController.getCurrentMode(),
   dispose: () => {
+    clearCue();
     lipSyncEngine.dispose();
     gazeController.dispose();
     gazeInitialized = false;

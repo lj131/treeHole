@@ -64,6 +64,7 @@ import {
   type Framing,
 } from '@/utils/avatar3d'
 import type { Model3DConfig } from '@/types/api'
+import type { AvatarCueKind } from '@/utils/avatarCue'
 import { subscribeTtsLipSync } from '@/services/webrtcService'
 import {
   getCharacterAvatarUrl,
@@ -273,6 +274,8 @@ defineExpose({
   updateMouthMorph: (intensity: number) => {
     avatarRef.value?.updateMouthMorph(intensity)
   },
+  /** 括号动作 → 临时表演（上层拿到的就是这个句柄） */
+  playCue: (kind: AvatarCueKind) => avatarRef.value?.playCue?.(kind),
   /** 供 UI / 测试判断是否在用内置 demo 模型 */
   isFallbackModel: () => isFallbackModel.value,
   /** 当前生效的模型 URL */

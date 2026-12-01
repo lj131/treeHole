@@ -12,6 +12,7 @@
       <aside class="panel left-panel">
         <div class="glass-card character-card">
           <CharacterPortrait3D
+            ref="desktopPortrait"
             v-if="isDesktop"
             class="portrait-3d-slot"
             :character-id="store.currentCharacterId || 'default'"
@@ -304,6 +305,7 @@
         <section v-if="mobileTab === 'character'" class="mobile-drawer">
           <div class="mobile-drawer-inner">
             <CharacterPortrait3D
+              ref="mobilePortrait"
               v-if="!isDesktop"
               class="mobile-char-portrait"
               :character-id="store.currentCharacterId || 'default'"
@@ -556,6 +558,7 @@ import CharacterPortrait3D from '@/components/3d/CharacterPortrait3D.vue'
 import { synthesizeSpeech } from '@/api/chat'
 import { echoText } from '@/utils/memoryEcho'
 import { burstStartIndex, burstText } from '@/utils/chatBurst'
+import { scheduleAvatarCues, type AvatarCueHandle } from '@/utils/avatarCuePlayer'
 import {
   playTtsBlob,
   stopTtsAudio,
@@ -581,6 +584,18 @@ const isDesktop = ref(
 let desktopMq: MediaQueryList | null = null
 const onDesktopMq = (e: MediaQueryListEvent) => {
   isDesktop.value = e.matches
+}
+
+// 括号动作 → 3D 表演：桌面/移动端各有一个立绘，同一时刻只有一个挂载
+const desktopPortrait = ref<AvatarCueHandle | null>(null)
+const mobilePortrait = ref<AvatarCueHandle | null>(null)
+let cancelCues: (() => void) | null = null
+
+function playCuesForText(text: string): void {
+  cancelCues?.()
+  cancelCues = scheduleAvatarCues(text, () =>
+    isDesktop.value ? desktopPortrait.value : mobilePortrait.value,
+  )
 }
 
 // 输入框状态追踪
@@ -786,12 +801,16 @@ watch(
   () => store.loading,
   (loading, wasLoading) => {
     if (!wasLoading || loading) return // 只认 true → false 的下降沿
+    const msgs = store.displayMessages
+    const last = msgs[msgs.length - 1]
+    if (!last || last.role !== 'assistant' || !last.content || last.failed) return
+
+    // 文字里的括号动作交给 3D 演，和朗读开关无关（2026-12-01）
+    playCuesForText(burstText(msgs, msgs.length - 1))
+
     if (!readAloudOn.value) return
-  const msgs = store.displayMessages
-  const last = msgs[msgs.length - 1]
-  if (!last || last.role !== 'assistant' || !last.content || last.failed) return
-  // speak 内部会按 continuation 找到整轮的第一条并拼全文（分段后别只念最后一段）
-  speak(msgs.length - 1)
+    // speak 内部会按 continuation 找到整轮的第一条并拼全文（分段后别只念最后一段）
+    speak(msgs.length - 1)
 },
 )
 
@@ -811,7 +830,11 @@ onMounted(async () => {
   // **放在 initChatService 之后** —— 它要先 load 完历史，否则可能和刷新抢顺序。
   // 服务端一次离开只给一次，所以重复挂载不会重复出现。
   void store.fetchGreeting().then((added) => {
-    if (added) scrollToBottom()
+    if (!added) return
+    const msgs = store.displayMessages
+    const last = msgs[msgs.length - 1]
+    if (last?.role === 'assistant') playCuesForText(last.content)
+    scrollToBottom()
   })
   startProactivePolling()
   scrollToBottom()
@@ -821,6 +844,8 @@ onUnmounted(() => {
   desktopMq?.removeEventListener('change', onDesktopMq)
   desktopMq = null
   stopProactivePolling()
+  cancelCues?.()
+  cancelCues = null
   unsubPlayState?.()
   unsubPlayState = null
   stopTtsAudio()
