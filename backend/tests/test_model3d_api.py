@@ -2,9 +2,11 @@
 
 依赖 conftest 的 session 级 TestClient + function 级 tmp_data_dir（cwd 隔离）。
 """
+import io
 import json
 import os
 import uuid
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -92,6 +94,22 @@ def _upload_mmd(client, headers, model=("avatar.pmx", b"PMX" * 64),
     return client.post(
         f"/character/model/mmd?character_id={char_id}",
         files=files,
+        headers=headers,
+    )
+
+
+def _zip_bytes(entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _upload_mmd_archive(client, headers, entries, filename="bundle.zip", char_id=CHAR_ID):
+    return client.post(
+        f"/character/model/mmd?character_id={char_id}",
+        files={"archive": (filename, _zip_bytes(entries), "application/zip")},
         headers=headers,
     )
 
@@ -375,6 +393,101 @@ def test_upload_mmd_requires_approved(client, tmp_data_dir):
                         json={"username": name, "password": "pass1234"}).json()["token"]
     r = _upload_mmd(client, {"Authorization": f"Bearer {token}"})
     assert r.status_code == 403, r.text
+
+
+# ---------- MMD 压缩包上传 ----------
+
+def test_upload_mmd_archive_nested_bundle(client, tmp_data_dir, auth):
+    r = _upload_mmd_archive(client, auth, {
+        "MyModel/model.pmx": b"PMX" * 64,
+        "MyModel/tex/body.png": b"\x89PNG" + b"t" * 64,
+        "MyModel/idle.vmd": b"VMD" * 32,
+        "MyModel/dance.vmd": b"VMD" * 16,
+        "MyModel/readme.txt": b"ignore",
+        "__MACOSX/._model.pmx": b"junk",
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    cfg = body["model3d"]
+    assert body["message"] == "MMD 压缩包上传成功"
+    assert cfg["format"] == "pmx"
+    assert cfg["url"].endswith("/MyModel/model.pmx")
+    assert cfg["mmd"]["resource_path"].endswith("/MyModel/")
+    assert cfg["mmd"]["textures"] == [f"{cfg['mmd']['resource_path']}tex/body.png"]
+    assert len(cfg["mmd"]["motions"]) == 2
+    # idle 优先于 dance，哪怕字母序在前
+    assert cfg["mmd"]["active_motion"].endswith("/idle.vmd")
+
+    token = cfg["mmd"]["resource_path"].strip("/").split("/")[-2]
+    bundle = Path("data/models", token)
+    assert (bundle / "MyModel" / "model.pmx").exists()
+    assert (bundle / "MyModel" / "tex" / "body.png").exists()
+    assert not (bundle / "MyModel" / "readme.txt").exists()
+    assert "ignored_files" in body
+
+
+def test_upload_mmd_archive_rejects_non_zip(client, tmp_data_dir, auth):
+    r = _upload_mmd_archive(client, auth, {"model.pmx": b"PMX" * 8}, filename="bundle.rar")
+    assert r.status_code == 200, r.text
+    assert ".zip" in r.json()["error"]
+    assert _bundle_dirs() == []
+
+
+def test_upload_mmd_archive_rejects_conflict_with_manual_files(client, tmp_data_dir, auth):
+    r = client.post(
+        f"/character/model/mmd?character_id={CHAR_ID}",
+        files=[
+            ("archive", ("bundle.zip", _zip_bytes({"model.pmx": b"PMX" * 8}), "application/zip")),
+            ("model", ("avatar.pmx", b"PMX" * 8, "application/octet-stream")),
+        ],
+        headers=auth,
+    )
+    assert r.status_code == 200, r.text
+    assert "二选一" in r.json()["error"]
+    assert _bundle_dirs() == []
+
+
+def test_upload_mmd_archive_rejects_traversal(client, tmp_data_dir, auth):
+    r = _upload_mmd_archive(client, auth, {
+        "model.pmx": b"PMX" * 8,
+        "../escape.png": b"x" * 32,
+    })
+    assert r.status_code == 200, r.text
+    assert "路径不合法" in r.json()["error"]
+    assert _bundle_dirs() == []
+    assert not (Path("data") / "escape.png").exists()
+
+
+def test_upload_mmd_archive_rejects_multiple_models(client, tmp_data_dir, auth):
+    r = _upload_mmd_archive(client, auth, {
+        "a.pmx": b"PMX" * 8,
+        "b.pmd": b"PMD" * 8,
+    })
+    assert r.status_code == 200, r.text
+    assert "多个模型" in r.json()["error"]
+    assert _bundle_dirs() == []
+
+
+def test_upload_mmd_archive_without_textures_returns_warning(client, tmp_data_dir, auth):
+    r = _upload_mmd_archive(client, auth, {"model.pmx": b"PMX" * 8})
+    assert r.status_code == 200, r.text
+    assert "贴图" in r.json()["warning"]
+
+
+def test_upload_mmd_archive_replaces_old_bundle(client, tmp_data_dir, auth):
+    first = _upload_mmd_archive(client, auth, {"model.pmx": b"PMX" * 8}).json()
+    old_token = first["model3d"]["mmd"]["resource_path"].strip("/").split("/")[-1]
+
+    second = _upload_mmd_archive(client, auth, {
+        "Nested/other.pmd": b"PMD" * 8,
+        "Nested/body.png": b"p" * 32,
+    }).json()
+    new_token = second["model3d"]["mmd"]["resource_path"].strip("/").split("/")[-2]
+
+    assert old_token != new_token
+    assert not Path("data/models", old_token).exists()
+    assert Path("data/models", new_token, "Nested", "other.pmd").exists()
+    assert second["model3d"]["format"] == "pmd"
 
 
 # ---------- 配置 ----------

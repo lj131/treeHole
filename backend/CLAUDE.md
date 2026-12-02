@@ -76,7 +76,7 @@ pytest -k relationship        # 按名筛选
   所以 patch 索引路径不只是"写隔离"，也是"读隔离"。
 - **作用域**：`client` / `fake_deepseek` / `disable_rag` / `admin_token` 是 session 级（整会话一个 TestClient lifespan，避免反复 start/stop lifespan 时 TTS 队列任务残留卡死）；`tmp_data_dir` / `approved_user` 是 function 级。
 - 覆盖：纯逻辑单测（query_classifier / relationship_level / memory_defaults / story_migration / self_awareness_tracking / prompt_sections / utils / **model3d**）+ API 集成（health / auth 注册登录审批 / 角色切换 / chat mock LLM / 角色访问隔离逻辑 / **3D 模型上传·配置·删除**）。
-- **3D 模型测试**：`tests/test_model3d.py`（纯函数：格式判定 / MMD 资源校验与安全路径 / clamp）+ `tests/test_model3d_api.py`（VRM/glTF 上传、MMD 整包落盘与相对路径保留、非法扩展名/路径穿越不留残渣、超限拒绝、重复上传清旧 bundle、配置 clamp 与 `mmd.active_motion` 局部更新、删除清理、外链不误删、权限 403）。注意 `tmp_data_dir` 的 cwd 隔离：模型落盘路径是相对的 `data/models`，断言走 `Path("data/models")`；MMD bundle 用 `_bundle_dirs()` 列目录。
+- **3D 模型测试**：`tests/test_model3d.py`（纯函数：格式判定 / MMD 资源校验与安全路径 / clamp）+ `tests/test_mmd_archive.py`（zip 编码还原、嵌套目录、路径穿越、符号链接、重复路径、多模型、限额、idle 优选）+ `tests/test_model3d_api.py`（VRM/glTF 上传、MMD 手动/zip 整包落盘与相对路径保留、非法扩展名/路径穿越不留残渣、超限拒绝、重复上传清旧 bundle、配置 clamp 与 `mmd.active_motion` 局部更新、删除清理、外链不误删、权限 403）。注意 `tmp_data_dir` 的 cwd 隔离：模型落盘路径是相对的 `data/models`，断言走 `Path("data/models")`；MMD bundle 用 `_bundle_dirs()` 列目录。
 
 #### 经理级要求（2026-10-14 起立，写测试前读）
 
@@ -458,7 +458,7 @@ Character definitions in `data/characters/{id}.json` are static (read-only after
 
 角色可以绑定一个 3D 模型，前端 `CharacterPortrait3D` 会在聊天页 / 语音通话 / 桌面挂件里渲染它；未绑定或加载失败时自动降级为 2D 头像。MMD（`.pmx` / `.pmd` + 贴图 + `.vmd`）走独立的多文件上传接口。
 
-**存储**：VRM/glTF 文件落在 `data/models/{character_id}_{hex}.{ext}`；MMD 整套资源落在 `data/models/{token}/`，保留上传时的相对目录（PMX 内部贴图路径依赖它）。都通过 `app.mount("/models", StaticFiles(...))` 静态托管。角色 JSON 里新增 `model3d` 字段：
+**存储**：VRM/glTF 文件落在 `data/models/{character_id}_{hex}.{ext}`；MMD 整套资源落在 `data/models/{token}/`，保留上传时的相对目录（PMX 内部贴图路径依赖它）。MMD 支持 **zip 整包上传（推荐）** 或手动多文件；zip 由 `funcation/mmd_archive.py` 安全解压。都通过 `app.mount("/models", StaticFiles(...))` 静态托管。角色 JSON 里新增 `model3d` 字段：
 
 ```json
 "model3d": {
@@ -490,7 +490,9 @@ Character definitions in `data/characters/{id}.json` are static (read-only after
 - **先落临时文件再校验**：上传先写 `data/models/.upload_<hex>.part`，校验通过才 `os.replace` 成正式文件，非法/超限文件不会留下残渣。
 - **大小上限**：默认 64MB，环境变量 `MODEL_MAX_MB` 可覆盖（`model3d.max_model_bytes()`）。
 - **旧文件清理**：重新上传时删除上一个由本服务托管的文件；`_delete_managed_model_assets()` 连 MMD 贴图/动作和资源目录一起清，`_delete_managed_model_file()` 只处理 `/models/` 前缀且只取 basename（天然防目录穿越），外链 URL 一律不动。
-- **MMD 整包上传**：`validate_upload()` 只认 `.pmx/.pmd` 为合法 MMD 模型，单文件接口会直接拒绝并提示改走 `/character/model/mmd`；贴图（`.png/.jpg/.jpeg/.bmp/.tga`）与动作（`.vmd`）各自校验扩展名和大小，路径经 `safe_asset_path()` 拒绝绝对路径 / `..` / 盘符。任何一步失败都会清掉整个 bundle，不留半成品。
+- **MMD 整包上传**：`validate_upload()` 只认 `.pmx/.pmd` 为合法 MMD 模型，单文件接口会直接拒绝并提示改走 `/character/model/mmd`；贴图（`.png/.jpg/.jpeg/.bmp/.tga/.spa/.sph`）与动作（`.vmd`）各自校验扩展名和大小，路径经 `safe_asset_path()` 拒绝绝对路径 / `..` / 盘符。任何一步失败都会清掉整个 bundle，不留半成品。
+- **zip 解压是安全边界**（`funcation/mmd_archive.py`）：只解压模型/贴图/动作三类资源，跳过 `readme`、`__MACOSX`、`.DS_Store`；拒绝加密条目、符号链接、路径穿越、重复路径、空文件、多模型；压缩包大小、解压总量、条目数都有上限，按块写入并实时计数（`ZipInfo.file_size` 可伪造）。`decode_zip_name()` 处理没有 UTF-8 标志位的老 zip（cp437 → UTF-8 / Shift-JIS / GBK）。
+- **模型可能在子目录**：`resource_path` 取模型所在目录而不是 bundle 根目录，否则 `MyModel/model.pmx` 引用 `tex/body.png` 会 404。`pick_active_motion()` 优先选 idle/待機/loop 动作。
 - **配置局部更新要深合并**：`PATCH /character/model/config` 传 `mmd.active_motion` 时若整体替换 `mmd`，会把 `resource_path` / `motions` 冲掉；`api.py` 里对 `mmd` 做了一层浅 merge。
 - **权限**：与头像一致，走 `_load_owned_character()`（`character_id` 可选，缺省用该用户当前角色）→ `_check_character_access()`；读取只需 `require_auth`，上传/改配置/删除需要 `require_approved`。
 - **列表摘要**：`get_all_characters()` 返回精简的 `model3d: {url, format, enabled}`（未绑定为 `null`），前端用它在角色卡上显示 3D 标识。

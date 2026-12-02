@@ -30,8 +30,9 @@ EXTENSION_FORMAT_MAP: dict[str, str] = {
 }
 
 #: MMD 附属资源。模型本体走 `validate_upload`，贴图 / VMD 动作走各自校验。
+#: `.spa` / `.sph` 是 MMD 的球面贴图（sphere map），PMX 材质会直接引用，不能丢。
 MMD_TEXTURE_EXTENSIONS: frozenset[str] = frozenset(
-    {".png", ".jpg", ".jpeg", ".bmp", ".tga"}
+    {".png", ".jpg", ".jpeg", ".bmp", ".tga", ".spa", ".sph"}
 )
 MMD_MOTION_EXTENSIONS: frozenset[str] = frozenset({".vmd"})
 

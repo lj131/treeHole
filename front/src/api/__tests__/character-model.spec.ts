@@ -10,6 +10,8 @@ import {
   updateCharacterModelConfig,
   deleteCharacterModel,
   uploadCharacterModel,
+  uploadMmdArchive,
+  uploadMmdCharacterModel,
 } from '@/api/character'
 import type { Model3DConfig } from '@/types/api'
 
@@ -118,5 +120,47 @@ describe('character 3D model API client', () => {
     stubFetch(false, { detail: '无权访问该角色' })
     const file = new File(['x'], 'a.vrm')
     await expect(uploadCharacterModel(file, 'linwan')).rejects.toThrow('无权访问该角色')
+  })
+
+  it('uploadMmdArchive 用 archive 字段提交压缩包', async () => {
+    const fetchMock = stubFetch(true, {
+      message: 'MMD 压缩包上传成功',
+      model3d: { ...model, format: 'pmx' },
+      ignored_files: 2,
+    })
+    const archive = new File([new Uint8Array([1, 2, 3])], 'bundle.zip', { type: 'application/zip' })
+
+    const res = await uploadMmdArchive(archive, 'linwan')
+
+    expect(res.ignored_files).toBe(2)
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toContain('/character/model/mmd?character_id=linwan')
+    expect(init.method).toBe('POST')
+    expect((init.body as FormData).get('archive')).toBe(archive)
+    expect((init.headers as Record<string, string>)['Content-Type']).toBeUndefined()
+  })
+
+  it('uploadMmdCharacterModel 提交 model + textures + motions', async () => {
+    const fetchMock = stubFetch(true, {
+      message: 'MMD 模型上传成功',
+      model3d: { ...model, format: 'pmx' },
+    })
+    const modelFile = new File(['pmx'], 'model.pmx')
+    const tex = new File(['png'], 'body.png')
+    const motion = new File(['vmd'], 'idle.vmd')
+
+    await uploadMmdCharacterModel(modelFile, [tex], [motion], 'linwan')
+
+    const [, init] = fetchMock.mock.calls[0]!
+    const form = init.body as FormData
+    expect(form.get('model')).toBe(modelFile)
+    expect(form.getAll('textures')).toEqual([tex])
+    expect(form.getAll('motions')).toEqual([motion])
+  })
+
+  it('uploadMmdArchive 把后端 error 转成异常', async () => {
+    stubFetch(true, { error: '压缩包里没有找到 .pmx / .pmd 模型' })
+    const archive = new File(['zip'], 'bundle.zip')
+    await expect(uploadMmdArchive(archive, 'linwan')).rejects.toThrow('没有找到')
   })
 })

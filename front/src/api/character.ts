@@ -102,10 +102,24 @@ export const getCharacterModel = (characterId?: string) => {
   return request<CharacterModelResponse>(`/character/model${qs}`)
 }
 
-/** 上传 3D 模型文件（.vrm / .glb / .gltf）并绑定到角色 */
-export const uploadCharacterModel = async (file: File, characterId?: string) => {
-  const formData = new FormData()
-  formData.append('file', file)
+interface ModelUploadResponse {
+  message: string
+  model3d: Model3DConfig
+  warning?: string
+  /** zip 里被忽略的非 MMD 文件数量 */
+  ignored_files?: number
+}
+
+/**
+ * 上传接口统一走裸 fetch + FormData：
+ * 不能设置 JSON Content-Type，浏览器要自己带 multipart boundary。
+ */
+async function postModelForm(
+  path: string,
+  formData: FormData,
+  fallbackError: string,
+  characterId?: string,
+): Promise<ModelUploadResponse> {
   const base = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
   const qs = characterId ? `?character_id=${encodeURIComponent(characterId)}` : ''
   const headers: Record<string, string> = {}
@@ -117,27 +131,35 @@ export const uploadCharacterModel = async (file: File, characterId?: string) => 
   } catch {
     // localStorage 不可用，忽略
   }
-  const res = await fetch(`${base}/character/model${qs}`, {
+
+  const res = await fetch(`${base}${path}${qs}`, {
     method: 'POST',
     headers,
     body: formData,
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
-    throw new Error(err.detail || err.error || '模型上传失败')
+    throw new Error(err.detail || err.error || fallbackError)
   }
-  const body = (await res.json()) as { error?: string; model3d?: Model3DConfig }
+  const body = (await res.json()) as Partial<ModelUploadResponse> & { error?: string }
   if (body.error) {
     throw new Error(body.error)
   }
-  return body as { message: string; model3d: Model3DConfig; warning?: string }
+  return body as ModelUploadResponse
+}
+
+/** 上传 3D 模型文件（.vrm / .glb / .gltf）并绑定到角色 */
+export const uploadCharacterModel = (file: File, characterId?: string) => {
+  const formData = new FormData()
+  formData.append('file', file)
+  return postModelForm('/character/model', formData, '模型上传失败', characterId)
 }
 
 /**
  * 上传 MMD 整套资源（.pmx/.pmd + 贴图 + .vmd 动作）并绑定到角色。
  * 必须走独立接口：MMDLoader 依赖 PMX 内部的相对贴图路径，不能单文件上传。
  */
-export const uploadMmdCharacterModel = async (
+export const uploadMmdCharacterModel = (
   model: File,
   textures: File[],
   motions: File[],
@@ -147,41 +169,17 @@ export const uploadMmdCharacterModel = async (
   formData.append('model', model)
   textures.forEach((file) => formData.append('textures', file))
   motions.forEach((file) => formData.append('motions', file))
+  return postModelForm('/character/model/mmd', formData, 'MMD 模型上传失败', characterId)
+}
 
-  const base = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
-  const qs = characterId ? `?character_id=${encodeURIComponent(characterId)}` : ''
-  const headers: Record<string, string> = {}
-  try {
-    const token = localStorage.getItem('auth_token')
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`
-    }
-  } catch {
-    // localStorage 不可用，忽略
-  }
-  const res = await fetch(`${base}/character/model/mmd${qs}`, {
-    method: 'POST',
-    headers,
-    body: formData,
-  })
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}))
-    throw new Error(err.detail || err.error || 'MMD 模型上传失败')
-  }
-  const body = (await res.json()) as {
-    error?: string
-    message?: string
-    model3d?: Model3DConfig
-    warning?: string
-  }
-  if (body.error) {
-    throw new Error(body.error)
-  }
-  return body as {
-    message: string
-    model3d: Model3DConfig
-    warning?: string
-  }
+/**
+ * 上传 MMD 压缩包（推荐）。
+ * zip 内保持 PMX 与贴图的相对目录，后端会安全解压并自动识别模型/贴图/动作。
+ */
+export const uploadMmdArchive = (archive: File, characterId?: string) => {
+  const formData = new FormData()
+  formData.append('archive', archive)
+  return postModelForm('/character/model/mmd', formData, 'MMD 压缩包上传失败', characterId)
 }
 
 /** 局部更新 3D 模型配置（缩放 / 相机 / 表情等） */

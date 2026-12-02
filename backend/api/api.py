@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from openai import OpenAI
 from pydantic import BaseModel
 
-from funcation import memory, model3d, prompt
+from funcation import memory, mmd_archive, model3d, prompt
 from funcation import memory_agent
 from funcation import group_chat
 from funcation import diary_agent
@@ -1713,7 +1713,8 @@ async def upload_character_model(
 # 上传 MMD 模型（PMX/PMD + 贴图 + VMD 动作）
 @app.post("/character/model/mmd")
 async def upload_character_mmd_model(
-    model: UploadFile = File(...),
+    model: UploadFile | None = File(default=None),
+    archive: UploadFile | None = File(default=None),
     textures: list[UploadFile] = File(default=[]),
     motions: list[UploadFile] = File(default=[]),
     character_id: str | None = Form(None),
@@ -1721,13 +1722,18 @@ async def upload_character_mmd_model(
 ):
     """上传 MMD 模型及其附属资源并绑定到角色。
 
-    MMD 的贴图路径写在 PMX/PMD 内部，不能随便改名 —— 所以整套资源放进
-    `/models/{token}/` 子目录并保留相对路径，`MMDLoader.setResourcePath()` 指到这里。
+    两种方式二选一：
+    - `archive`：.zip 整包，保留 PMX 内部相对贴图路径（推荐）；
+    - `model` + `textures[]` + `motions[]`：手动逐个上传。
+
+    整套资源放进 `/models/{token}/`，`MMDLoader.setResourcePath()` 指向
+    **模型所在目录**（模型可能位于 zip 的子目录里）。
     """
     character = _load_owned_character(user, character_id)
     token = uuid.uuid4().hex[:12]
     bundle_dir = os.path.join(MODELS_DIR, token)
     os.makedirs(bundle_dir, exist_ok=True)
+    archive_tmp = os.path.join(MODELS_DIR, f".mmd_{token}.zip.part")
 
     def _write(upload: UploadFile, dest: str) -> int:
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -1735,51 +1741,96 @@ async def upload_character_mmd_model(
             shutil.copyfileobj(upload.file, f)
         return os.path.getsize(dest)
 
+    def _write_limited(upload: UploadFile, dest: str, limit: int) -> int:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        total = 0
+        with open(dest, "wb") as f:
+            while True:
+                chunk = upload.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError(
+                        f"压缩包过大，上限 {limit / 1024 / 1024:.0f}MB"
+                    )
+                f.write(chunk)
+        return total
+
+    def _resource_path(model_rel: str) -> str:
+        parent = os.path.dirname(model_rel)
+        return f"/models/{token}/{parent}/" if parent else f"/models/{token}/"
+
     committed = False
+    archive_skipped = 0
     try:
-        tmp_model = os.path.join(bundle_dir, f".model_{uuid.uuid4().hex}.part")
-        try:
-            size = _write(model, tmp_model)
-            ext, fmt = model3d.validate_upload(model.filename, size)
-            if not model3d.is_mmd_format(fmt):
-                raise ValueError("MMD 上传仅支持 .pmx / .pmd 模型")
-            model_filename = model3d.build_model_filename(character["id"], ext, token)
-            os.replace(tmp_model, os.path.join(bundle_dir, model_filename))
-        finally:
-            if os.path.exists(tmp_model):
-                try:
-                    os.remove(tmp_model)
-                except (Exception, SystemExit):
-                    pass
+        if archive is not None and model is not None:
+            raise ValueError("压缩包和单文件模型只能二选一")
+        if archive is None and model is None:
+            raise ValueError("请上传 MMD 压缩包，或至少选择一个 .pmx / .pmd 模型")
+        if archive is not None and (textures or motions):
+            raise ValueError("压缩包里已经包含贴图/动作，请勿再单独上传")
 
-        texture_urls: list[str] = []
-        for upload in textures:
-            rel = model3d.safe_asset_path(upload.filename or "")
-            model3d.validate_mmd_asset(
-                upload.filename,
-                _write(upload, os.path.join(bundle_dir, rel)),
-                "texture",
-            )
-            texture_urls.append(f"/models/{token}/{rel}")
+        if archive is not None:
+            ext = os.path.splitext((archive.filename or "").lower())[1]
+            if ext != ".zip":
+                raise ValueError("MMD 压缩包仅支持 .zip")
+            _write_limited(archive, archive_tmp, mmd_archive.max_archive_bytes())
+            parsed = mmd_archive.extract_mmd_archive(archive_tmp, bundle_dir)
+            model_rel = parsed.model_path
+            fmt = model3d.detect_format(model_rel)
+            if not fmt or not model3d.is_mmd_format(fmt):
+                raise ValueError("压缩包里的模型必须是 .pmx / .pmd")
+            texture_rels = list(parsed.textures)
+            motion_rels = list(parsed.motions)
+            archive_skipped = parsed.skipped
+        else:
+            tmp_model = os.path.join(bundle_dir, f".model_{uuid.uuid4().hex}.part")
+            try:
+                size = _write(model, tmp_model)
+                ext, fmt = model3d.validate_upload(model.filename, size)
+                if not model3d.is_mmd_format(fmt):
+                    raise ValueError("MMD 上传仅支持 .pmx / .pmd 模型")
+                model_rel = model3d.build_model_filename(character["id"], ext, token)
+                os.replace(tmp_model, os.path.join(bundle_dir, model_rel))
+            finally:
+                if os.path.exists(tmp_model):
+                    try:
+                        os.remove(tmp_model)
+                    except (Exception, SystemExit):
+                        pass
 
-        motion_urls: list[str] = []
-        for upload in motions:
-            rel = model3d.safe_asset_path(upload.filename or "")
-            model3d.validate_mmd_asset(
-                upload.filename,
-                _write(upload, os.path.join(bundle_dir, rel)),
-                "motion",
-            )
-            motion_urls.append(f"/models/{token}/{rel}")
+            texture_rels = []
+            for upload in textures:
+                rel = model3d.safe_asset_path(upload.filename or "")
+                model3d.validate_mmd_asset(
+                    upload.filename,
+                    _write(upload, os.path.join(bundle_dir, rel)),
+                    "texture",
+                )
+                texture_rels.append(rel)
 
-        resource_path = f"/models/{token}/"
+            motion_rels = []
+            for upload in motions:
+                rel = model3d.safe_asset_path(upload.filename or "")
+                model3d.validate_mmd_asset(
+                    upload.filename,
+                    _write(upload, os.path.join(bundle_dir, rel)),
+                    "motion",
+                )
+                motion_rels.append(rel)
+
+        resource_path = _resource_path(model_rel)
+        texture_urls = [f"/models/{token}/{rel}" for rel in texture_rels]
+        motion_urls = [f"/models/{token}/{rel}" for rel in motion_rels]
+        active_rel = mmd_archive.pick_active_motion(motion_rels)
         config = model3d.build_default_config(
-            f"{resource_path}{model_filename}",
+            f"/models/{token}/{model_rel}",
             fmt,
             mmd={
                 "resource_path": resource_path,
                 "motions": motion_urls,
-                "active_motion": motion_urls[0] if motion_urls else "",
+                "active_motion": f"/models/{token}/{active_rel}" if active_rel else "",
                 "textures": texture_urls,
             },
             updated_at=_now_iso(),
@@ -1788,6 +1839,11 @@ async def upload_character_mmd_model(
     except (Exception, SystemExit) as e:  # noqa: BLE001 - 上传失败要清理整个 bundle
         return {"error": str(e) if isinstance(e, ValueError) else f"MMD 上传失败: {e}"}
     finally:
+        if os.path.exists(archive_tmp):
+            try:
+                os.remove(archive_tmp)
+            except (Exception, SystemExit):
+                pass
         if not committed:
             shutil.rmtree(bundle_dir, ignore_errors=True)
 
@@ -1796,9 +1852,18 @@ async def upload_character_mmd_model(
 
     character["model3d"] = config
     mc.save_character(character)
-    result: dict[str, Any] = {"message": "MMD 模型上传成功", "model3d": config}
+    result: dict[str, Any] = {
+        "message": "MMD 压缩包上传成功" if archive is not None else "MMD 模型上传成功",
+        "model3d": config,
+    }
+    if archive_skipped:
+        result["ignored_files"] = archive_skipped
     if not texture_urls:
-        result["warning"] = "未上传贴图；如果模型贴图丢失，请连同贴图层一起重新上传"
+        result["warning"] = (
+            "未找到贴图；请确认 zip 内保留了相对目录"
+            if archive is not None
+            else "未上传贴图；如果模型贴图丢失，请连同贴图层一起重新上传"
+        )
     return result
 
 

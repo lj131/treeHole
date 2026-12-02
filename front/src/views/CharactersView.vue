@@ -122,7 +122,7 @@
           <span>🧊</span> 3D 模型 · {{ modelChar?.name }}
         </h2>
         <p class="modal-tip">
-          上传 VRM / glTF 或整套 MMD（PMX/PMD + 贴图 + VMD），聊天页与桌面挂件会自动切换为 3D 形象
+          上传 VRM / glTF，或 MMD 压缩包（PMX/PMD + 贴图 + VMD），聊天页与桌面挂件会自动切换为 3D 形象
         </p>
 
         <div class="model-body">
@@ -156,45 +156,69 @@
               />
             </div>
 
-            <!-- MMD 整套资源：贴图路径写在 PMX 内部，必须一起上传并保持相对目录 -->
+            <!-- MMD 推荐走 zip：贴图路径写在 PMX 内部，整包上传才能原样保留相对目录 -->
             <div class="form-group">
-              <label>MMD 模型 <span class="optional">（.pmx / .pmd）</span></label>
+              <label>MMD 压缩包 <span class="optional">（.zip，推荐）</span></label>
               <input
-                ref="mmdModelInput"
+                ref="mmdArchiveInput"
                 type="file"
-                accept=".pmx,.pmd"
+                accept=".zip,application/zip"
                 class="file-input"
                 :disabled="modelBusy"
-                @change="onMmdModelChange"
+                @change="onMmdArchiveChange"
               />
-            </div>
-            <div class="form-group">
-              <label>MMD 贴图 <span class="optional">（可多选：.png / .jpg / .jpeg / .bmp / .tga）</span></label>
-              <input
-                ref="mmdTexturesInput"
-                type="file"
-                multiple
-                accept=".png,.jpg,.jpeg,.bmp,.tga,image/*"
-                class="file-input"
-                :disabled="modelBusy"
-              />
-            </div>
-            <div class="form-group">
-              <label>MMD 动作 <span class="optional">（可多选：.vmd，可不传）</span></label>
-              <input
-                ref="mmdMotionsInput"
-                type="file"
-                multiple
-                accept=".vmd"
-                class="file-input"
-                :disabled="modelBusy"
-              />
+              <p class="model-hint">
+                zip 内可包含 .pmx / .pmd、贴图和多个 .vmd；后端会自动识别并保持目录结构。
+              </p>
             </div>
             <button
               class="btn-secondary mmd-upload-btn"
-              :disabled="modelBusy || !mmdModelFile"
-              @click="uploadMmdBundle"
-            >上传 MMD 整套资源</button>
+              :disabled="modelBusy || !mmdArchiveFile"
+              @click="uploadMmdArchiveBundle"
+            >上传 MMD 压缩包</button>
+
+            <details class="mmd-manual">
+              <summary>手动选择 MMD 文件（不使用压缩包）</summary>
+              <div class="form-group">
+                <label>MMD 模型 <span class="optional">（.pmx / .pmd）</span></label>
+                <input
+                  ref="mmdModelInput"
+                  type="file"
+                  accept=".pmx,.pmd"
+                  class="file-input"
+                  :disabled="modelBusy"
+                  @change="onMmdModelChange"
+                />
+              </div>
+              <div class="form-group">
+                <label>MMD 贴图 <span class="optional">（可多选：.png / .jpg / .jpeg / .bmp / .tga / .spa / .sph）</span></label>
+                <input
+                  ref="mmdTexturesInput"
+                  type="file"
+                  multiple
+                  accept=".png,.jpg,.jpeg,.bmp,.tga,.spa,.sph,image/*"
+                  class="file-input"
+                  :disabled="modelBusy"
+                />
+              </div>
+              <div class="form-group">
+                <label>MMD 动作 <span class="optional">（可多选：.vmd，可不传）</span></label>
+                <input
+                  ref="mmdMotionsInput"
+                  type="file"
+                  multiple
+                  accept=".vmd"
+                  class="file-input"
+                  :disabled="modelBusy"
+                />
+              </div>
+              <button
+                class="btn-secondary mmd-upload-btn"
+                :disabled="modelBusy || !mmdModelFile"
+                @click="uploadMmdBundle"
+              >上传手动选择的文件</button>
+            </details>
+
             <p v-if="modelUploading" class="model-hint">上传中...</p>
             <p v-if="isMmdConfig" class="model-hint">
               已绑定 MMD：{{ modelConfig?.mmd?.textures?.length || 0 }} 张贴图 ·
@@ -253,6 +277,7 @@
             </template>
 
             <p v-if="modelError" class="error-msg">{{ modelError }}</p>
+            <p v-if="modelNotice" class="model-hint">{{ modelNotice }}</p>
           </div>
         </div>
 
@@ -296,6 +321,7 @@ import {
   deleteCharacter,
   getCharacterModel,
   uploadCharacterModel,
+  uploadMmdArchive,
   uploadMmdCharacterModel,
   updateCharacterModelConfig,
   deleteCharacterModel,
@@ -315,9 +341,12 @@ const modelConfig = ref<Model3DConfig | null>(null)
 const modelUploading = ref(false)
 const modelSaving = ref(false)
 const modelError = ref('')
+/** 上传成功但有提示（例如 zip 里忽略了非 MMD 文件）时显示，不当作错误 */
+const modelNotice = ref('')
 const modelMaxSizeMb = ref(64)
 const modelExpressions = ref<string[]>(['neutral', 'happy', 'angry', 'sad', 'relaxed', 'surprised'])
 const modelFileInput = ref<HTMLInputElement | null>(null)
+const mmdArchiveInput = ref<HTMLInputElement | null>(null)
 const mmdModelInput = ref<HTMLInputElement | null>(null)
 const mmdTexturesInput = ref<HTMLInputElement | null>(null)
 const mmdMotionsInput = ref<HTMLInputElement | null>(null)
@@ -327,7 +356,12 @@ const isMmdConfig = computed(() =>
   modelConfig.value?.format === 'pmx' || modelConfig.value?.format === 'pmd',
 )
 /** DOM 的 files 不是响应式的，选中时手动存一份，按钮才能正确解禁。 */
+const mmdArchiveFile = ref<File | null>(null)
 const mmdModelFile = ref<File | null>(null)
+
+function onMmdArchiveChange(e: Event) {
+  mmdArchiveFile.value = (e.target as HTMLInputElement).files?.[0] ?? null
+}
 
 function onMmdModelChange(e: Event) {
   mmdModelFile.value = (e.target as HTMLInputElement).files?.[0] ?? null
@@ -337,6 +371,8 @@ async function openModel(char: CharacterBrief) {
   modelChar.value = char
   modelConfig.value = null
   modelError.value = ''
+  modelNotice.value = ''
+  mmdArchiveFile.value = null
   mmdModelFile.value = null
   showModel.value = true
   try {
@@ -357,6 +393,8 @@ function closeModel() {
   modelChar.value = null
   modelConfig.value = null
   modelError.value = ''
+  modelNotice.value = ''
+  mmdArchiveFile.value = null
   mmdModelFile.value = null
 }
 
@@ -378,17 +416,39 @@ async function handleModelFileChange(e: Event) {
   }
 }
 
+async function uploadMmdArchiveBundle() {
+  const archive = mmdArchiveFile.value
+  if (!archive || !modelChar.value) return
+  modelError.value = ''
+  modelNotice.value = ''
+  modelUploading.value = true
+  try {
+    const res = await uploadMmdArchive(archive, modelChar.value.id)
+    modelConfig.value = res.model3d
+    if (res.warning) modelNotice.value = res.warning
+    else if (res.ignored_files) {
+      modelNotice.value = `上传成功，已忽略 ${res.ignored_files} 个非 MMD 文件`
+    }
+    await loadCharacters()
+  } catch (err: unknown) {
+    modelError.value = errorMessage(err, 'MMD 压缩包上传失败')
+  } finally {
+    modelUploading.value = false
+  }
+}
+
 async function uploadMmdBundle() {
   const model = mmdModelFile.value
   if (!model || !modelChar.value) return
   modelError.value = ''
+  modelNotice.value = ''
   modelUploading.value = true
   try {
     const textures = Array.from(mmdTexturesInput.value?.files ?? [])
     const motions = Array.from(mmdMotionsInput.value?.files ?? [])
     const res = await uploadMmdCharacterModel(model, textures, motions, modelChar.value.id)
     modelConfig.value = res.model3d
-    if (res.warning) modelError.value = res.warning
+    if (res.warning) modelNotice.value = res.warning
     await loadCharacters()
   } catch (err: unknown) {
     modelError.value = errorMessage(err, 'MMD 上传失败')
@@ -1053,6 +1113,17 @@ onMounted(loadCharacters)
 .mmd-upload-btn {
   width: 100%;
   margin-top: 2px;
+}
+.mmd-manual {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.25);
+}
+.mmd-manual summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  color: var(--text-muted, #94a3b8);
+  margin-bottom: 8px;
 }
 .btn-danger {
   padding: 10px 18px;

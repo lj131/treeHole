@@ -177,7 +177,11 @@ dist-electron/                 # 构建后的 Electron 代码
 - 表情/眨眼/嘴型走 morph target（日文名优先、英文别名兜底）；VMD 用 `AnimationMixer`
   循环播放，且每帧先撤销上一帧叠加的骨骼偏移再更新 mixer，避免无动画轨道的骨骼漂移。
 - MMD 加载失败时 `CharacterPortrait3D.onLoadError()` 会切回 VRMAvatar + 内置 demo，不会白屏。
-  角色页配置弹窗支持模型 / 贴图 / 动作三组多文件选择，`active_motion` 可切换。
+- 角色页配置弹窗**优先让用户传 zip**（`uploadMmdArchive`，字段名 `archive`）：zip 里保持
+  PMX 与贴图的相对目录，后端自动识别模型/贴图/动作并优选 idle 动作；手动选择
+  模型/贴图/动作收在 `<details>` 里作为备用入口，`active_motion` 可切换。
+- 上传接口统一走 `postModelForm()`（裸 fetch + FormData，不能手动设 JSON Content-Type）；
+  `ignored_files` / `warning` 用提示样式展示，不要当错误红字。
 
 同一轮里的**桌面通知**也用 `burstText()` 拼整轮再发（`chatStore._finishStream()`）——
 只取最后一条 assistant 会变成"这回够详细了吧？"这种尾巴通知。

@@ -752,8 +752,9 @@ D3 MVP 将角色做成 Windows 桌面常驻小窗。**后端不新增接口**，
 VRM / glTF：CharactersView 上传 .vrm/.glb
   → POST /character/model（multipart）→ data/models/{char_id}_{hex}.{ext}
 
-MMD：CharactersView 传 .pmx/.pmd + 贴图 + .vmd
-  → POST /character/model/mmd → data/models/{token}/ 保留 PMX 内部相对贴图路径
+MMD：CharactersView 传 zip（推荐），或 .pmx/.pmd + 贴图 + .vmd
+  → POST /character/model/mmd（archive 或 model+textures[]+motions[]）
+  → data/models/{token}/ 保留 PMX 内部相对贴图路径
   → model3d.mmd{resource_path, motions, active_motion, textures}
 
 两者都写进角色 JSON 的 model3d{url, format, scale, rotation_y, camera_*, ...}
@@ -764,7 +765,7 @@ MMD：CharactersView 传 .pmx/.pmd + 贴图 + .vmd
 
 - **后端**：`funcation/model3d.py`（纯函数：白名单 / 大小限制 / clamp / 摘要）+ `api/api.py` 4 个路由；静态托管 `/models`（同 `/avatars`）。详见 `backend/CLAUDE.md`。
 - **前端**：`utils/avatar3d.ts` + `components/3d/*` + `CharactersView` 配置弹窗。详见 `front/CLAUDE.md`。
-- **MMD 是整套资源，不是单文件**：贴图路径写在 PMX/PMD 内部，必须整包上传并保持相对目录；单文件接口会拒绝 `.pmx/.pmd` 并提示改走 `/character/model/mmd`。MMDLoader 来自 `front/src/vendor/mmd/`（three 0.185 已移除内置实现），资源路径和 VMD URL 都要过 `toModelUrl()` 补 API base。表情/嘴型走 morph target，VMD 动作走 `AnimationMixer`，材质在加载后升级为新版 three 可渲染的 `MeshLambertMaterial`（MMDToonMaterial 在 0.185 下不产出可见像素）。
+- **MMD 是整套资源，不是单文件**：贴图路径写在 PMX/PMD 内部，必须整包上传并保持相对目录；单文件接口会拒绝 `.pmx/.pmd` 并提示改走 `/character/model/mmd`。**推荐直接传 zip**：后端安全解压、自动识别模型/贴图/动作，模型在子目录时 `resource_path` 会自动指向模型所在目录；手动多文件上传作为备用入口保留。MMDLoader 来自 `front/src/vendor/mmd/`（three 0.185 已移除内置实现），资源路径和 VMD URL 都要过 `toModelUrl()` 补 API base。表情/嘴型走 morph target，VMD 动作走 `AnimationMixer`，材质在加载后升级为新版 three 可渲染的 `MeshLambertMaterial`（MMDToonMaterial 在 0.185 下不产出可见像素）。
 - **降级顺序**：`model3d.url`（`enabled!==false`）→ 旧字段 `vrm_model` → 内置 demo `/models/rpm_demo.vrm`；WebGL 缺失或模型加载失败 → 静态头像。
 - **上限**：单文件默认 64MB（`MODEL_MAX_MB` 可覆盖）。
 - **3D 场景背景**：非透明模式用 `components/3d/sceneBackground.ts` 程序化生成的柔和夜色（低饱和渐变 + 极淡星点 + 细噪点防 banding）；透明模式交给页面。HDRI **只喂 `scene.environment`**，不当背景 —— 写实天空照配二次元人物很出戏。

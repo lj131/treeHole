@@ -213,3 +213,25 @@
 - 真浏览器：PMD 模型 + 贴图 + VMD 在角色页与聊天页均可见无报错；
   间隔 450ms 两帧差异 17860 px（动作确实在播）。证据：
   `D:/mmmy/3d-verify/mmd-{canvas,modal,chat,frame2}.png` + `mmd-report.json`。
+
+### 7.1 压缩包上传（2026-12-02 追加）
+
+用户问「直接上传个压缩包里面包含所需的文件这样可以吗」——可以，而且这是 MMD 的正确入口：
+贴图路径写在 PMX 内部，逐个选文件很容易把目录结构拍平。
+
+**后端**：新增 `funcation/mmd_archive.py`，`POST /character/model/mmd` 同时接受
+`archive`（zip）与原来的 `model + textures[] + motions[]`，二选一。
+- 只解压 `.pmx/.pmd`、贴图（含 `.spa/.sph` 球面贴图）、`.vmd`；readme / `__MACOSX` /
+  `.DS_Store` 直接跳过并计入 `ignored_files`。
+- 安全：拒绝加密条目、符号链接、路径穿越、重复路径（大小写不敏感）、空文件、多模型；
+  压缩包大小 / 解压总量 / 条目数三重上限，按块写入实时计数。
+- 老 zip 文件名编码：cp437 → UTF-8 / Shift-JIS / GBK 自动还原。
+- 模型在子目录时 `resource_path` 指向模型所在目录；`pick_active_motion()` 优先 idle/待機/loop。
+
+**前端**：配置弹窗把 zip 放在 MMD 首选项，手动多文件收进 `<details>`；
+`uploadMmdArchive()` 与手动上传共用 `postModelForm()`，避免三份重复的 token/fetch 逻辑。
+上传成功但忽略了非 MMD 文件时用提示样式展示，不冒充错误。
+
+**验收**：真浏览器上传嵌套目录 zip（`MyModel/fixture.pmd` + `body.png` + `idle.vmd`），
+配置解析为 `url=/models/{token}/MyModel/fixture.pmd`、`resource_path=/models/{token}/MyModel/`，
+预览正常渲染；截图 `D:/mmmy/3d-verify/mmd-zip-{canvas,modal}.png`。
