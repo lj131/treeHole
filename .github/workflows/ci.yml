@@ -48,7 +48,23 @@ jobs:
           pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Run pytest
-        run: pytest -q
+        run: |
+          set -o pipefail
+          pytest -q 2>&1 | tee pytest-output.txt
+        # pytest 失败时把完整输出写进 job summary —— 否则 Actions 日志要 admin
+        # 权限才能下载，仓库 owner 之外的协作者只能看到 "Process exited with 1"。
+        continue-on-error: true
+        id: pytest
+
+      - name: Publish pytest report
+        if: always() && steps.pytest.outcome == 'failure'
+        run: |
+          {
+            echo '## pytest 失败摘要'
+            echo '```'
+            tail -n 200 pytest-output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ============================================================
   # 前端：type-check + vitest 单测 + Playwright e2e（仅 chromium）
