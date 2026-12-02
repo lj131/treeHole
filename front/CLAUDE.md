@@ -176,6 +176,15 @@ dist-electron/                 # 构建后的 Electron 代码
   （MMD 面序与 glTF 不同，单面剔除会让整块模型消失）。
 - 表情/眨眼/嘴型走 morph target（日文名优先、英文别名兜底）；VMD 用 `AnimationMixer`
   循环播放，且每帧先撤销上一帧叠加的骨骼偏移再更新 mixer，避免无动画轨道的骨骼漂移。
+- **动作层（2026-12-02）**：VMD 按 URL 缓存 clip/action，切 `active_motion` 用
+  `switchMmdMotion()` 做 0.35s crossfade（旧 action 淡出后延时 stop）；异步加载加 token，
+  切模型期间的旧 clip 直接丢弃。无 VMD 时 idle 权重 1，有 VMD 降到 0.25。
+- **手臂基准姿态**：真实 MMD 模型多为 T-pose 导入，`MMD_ARM_REST_Z` / `MMD_ELBOW_REST_Z`
+  只在无 VMD 时把双臂压成 A-pose；有 VMD 时手臂完全交给动作，别叠加基准角。
+- **表情层**：`utils/mmdAvatarAnimation.ts` 是纯计算层，`MmdAvatar.vue` 每帧先
+  `clearManagedMorphs()` 再写；基础（mood/好感度）→ cue → 点击反应三层平滑混合，
+  后两层抑制前层而不是替换。眨眼分左右眼（4% 差异 + 18% 连眨），嘴型分 aa/oh/ee 三档，
+  缺 morph 时回落 aa。日文别名补了 `喜び` / `困る` / `なごみ` 这类真实模型常见名。
 - MMD 加载失败时 `CharacterPortrait3D.onLoadError()` 会切回 VRMAvatar + 内置 demo，不会白屏。
 - 角色页配置弹窗**优先让用户传 zip**（`uploadMmdArchive`，字段名 `archive`）：zip 里保持
   PMX 与贴图的相对目录，后端自动识别模型/贴图/动作并优选 idle 动作；手动选择
@@ -187,6 +196,10 @@ dist-electron/                 # 构建后的 Electron 代码
 只取最后一条 assistant 会变成"这回够详细了吧？"这种尾巴通知。
 按钮的 `▶ / ⋯ / ■` 和 `title` **全部**按 `burstStartIndex()` 判断，
 否则点第 2/3 条朗读时一轮里会同时出现 ▶ 和 ■（2026-12-01 修）。
+
+**E2E 定位聊天页控件别写死 class**：工具栏整体重排过，`.read-aloud-toggle` 这类
+旧选择器早就不存在了，测试会一直红但代码没问题。朗读开关用
+`button[title*="自动朗读"]` 定位（标题会随开关状态变，别用完整标题字符串）。
 
 **Initialization flow** (`Chat.vue` onMounted → `chatService.initChatService()`):
 1. 并发拉取：history, memory, favorability, character name, character list

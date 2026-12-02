@@ -47,15 +47,36 @@ import { MMDLoader } from '@/vendor/mmd/MMDLoader.js'
 import { toModelUrl, type Framing } from '@/utils/avatar3d'
 import type { AvatarCueKind } from '@/utils/avatarCue'
 import type { MmdAssets } from '@/types/api'
+import {
+  advanceMmdIdlePose,
+  blendMmdExpressions,
+  blinkEnvelope,
+  clamp01,
+  EXPRESSION_MORPHS,
+  IDLE_WEIGHT_WITH_MOTION,
+  MOTION_FADE_SECONDS,
+  MOUTH_VISEME_MORPHS,
+  NEUTRAL_MMD_POSE,
+  nextBlinkDelay,
+  normalizeMorphName,
+  pickMmdIdlePose,
+  smoothTowards,
+  switchMmdMotion,
+  visemeFromIntensity,
+  visemeWeights,
+  BLINK_LEFT_MORPHS,
+  BLINK_MORPHS,
+  BLINK_RIGHT_MORPHS,
+  zeroExpressionWeights,
+  type ExpressionWeights,
+  type MmdExpression,
+  type MmdIdlePose,
+  type MmdViseme,
+  type MouthWeights,
+} from '@/utils/mmdAvatarAnimation'
 import { lipSyncEngine } from './LipSyncEngine'
 
-type AvatarExpression =
-  | 'neutral'
-  | 'happy'
-  | 'angry'
-  | 'sad'
-  | 'surprised'
-  | 'relaxed'
+type AvatarExpression = MmdExpression
 
 interface Props {
   modelUrl: string
@@ -113,6 +134,15 @@ let scene: THREE.Scene | null = null
 let currentRoot: THREE.Group | null = null
 let currentModelUrl = ''
 let mixer: THREE.AnimationMixer | null = null
+/** 当前实际在淡入/播放的动作；和 activeMotionUrl 一起构成完整的动作状态。 */
+let activeAction: THREE.AnimationAction | null = null
+let activeMotionUrl = ''
+/** 同一个 clip / action 按 URL 缓存，切动作时不用重新下载 VMD。 */
+const motionClips = new Map<string, THREE.AnimationClip>()
+const motionActions = new Map<string, THREE.AnimationAction>()
+const pendingMotionStops = new Set<number>()
+/** 切模型 / 卸载期间回来的旧 VMD 直接丢弃，避免往新模型上套旧骨骼动画。 */
+let motionLoadToken = 0
 let clockElapsed = 0
 let spinAngle = 0
 
@@ -122,59 +152,61 @@ interface MorphRef {
 }
 const morphs = new Map<string, MorphRef[]>()
 const bones = new Map<string, THREE.Bone>()
-/** 上一帧叠加到骨骼上的角度；下一帧 mixer 更新前必须撤销，否则不参与动画的骨骼会一直漂移 */
-const lastBoneOffset = new Map<THREE.Bone, { yaw: number; pitch: number }>()
+/** 上一帧叠加到骨骼上的旋转；下一帧 mixer 更新前必须撤销，否则不参与动画的骨骼会一直漂移。 */
+const lastBoneOffset = new Map<THREE.Bone, { x: number; y: number; z: number }>()
 
 let mouthIntensity = 0
+let viseme: MmdViseme = 'neutral'
+const visemeWeightState: MouthWeights = { aa: 0, oh: 0, ee: 0 }
 let blinkProgress = -1
 let nextBlinkAt = 2.5
+
 let activeExpression: AvatarExpression = 'neutral'
 let activeExpressionWeight = 0.7
-const expressionWeights: Record<AvatarExpression, number> = {
-  neutral: 0,
-  happy: 0,
-  angry: 0,
-  sad: 0,
-  surprised: 0,
-  relaxed: 0,
-}
-
-let cueExpression: AvatarExpression | null = null
-let reactionExpression: AvatarExpression | null = null
+/** 三层表情：基础（mood/好感度）→ cue → 点击；各自平滑后再混合。 */
+const baseExpressionWeights: ExpressionWeights = zeroExpressionWeights()
+const cueExpressionWeights: ExpressionWeights = zeroExpressionWeights()
+const reactionExpressionWeights: ExpressionWeights = zeroExpressionWeights()
+let cueTargetName: AvatarExpression | null = null
+let cueTargetWeight = 0
+let reactionTargetName: AvatarExpression | null = null
+let reactionTargetWeight = 0
 let reactionTimer = 0
+
 let activeCue: { kind: AvatarCueKind; startedAt: number } | null = null
 let gazeX = 0
 let gazeY = 0
 let inputFocused = false
 let inputHasContent = false
 
+/** MMD 专用 idle：姿势池 + 缓动；有 VMD 时降权叠加，没 VMD 时接管全身。 */
+const idlePoseTarget: MmdIdlePose = { ...NEUTRAL_MMD_POSE }
+const idlePoseCurrent: MmdIdlePose = { ...NEUTRAL_MMD_POSE }
+let idleTimer = 2.5 + Math.random() * 3
+
+/**
+ * MMD 模型多以前 Tiara / T-pose 导入，不压手臂会一直平举。
+ * 这几组是「无 VMD 时的基准姿态」；有 VMD 时完全不叠，避免和动作打架。
+ * 轴向按 MMD 标准骨骼实测：左腕 -Z / 右腕 +Z 下沉，左右手肘对称内收。
+ */
+const MMD_ARM_REST_Z = { left: -1.15, right: 1.15 }
+const MMD_ELBOW_REST_Z = { left: -0.16, right: 0.16 }
+
 const CUE_DURATION_MS = 1100
 const CUE_SPECS: Record<AvatarCueKind, {
   expression?: AvatarExpression
+  weight?: number
   yaw: number
   pitch: number
+  gazeX: number
+  gazeY: number
 }> = {
-  'gaze-up': { yaw: 0, pitch: -0.1 },
-  'gaze-away': { yaw: 0.24, pitch: 0 },
-  'gaze-down': { yaw: 0, pitch: 0.12 },
-  smile: { expression: 'happy', yaw: 0, pitch: 0 },
-  sigh: { expression: 'relaxed', yaw: -0.06, pitch: 0.04 },
-  nod: { yaw: 0, pitch: 0.16 },
-}
-
-/** MMD 标准表情（日文）优先；英文别名照顾改造过的模型 */
-const EXPRESSION_MORPHS: Record<Exclude<AvatarExpression, 'neutral'>, string[]> = {
-  happy: ['笑い', '笑', 'smile', 'happy', 'joy'],
-  angry: ['怒り', '怒', 'angry'],
-  sad: ['悲しみ', '悲', 'sad'],
-  surprised: ['びっくり', '驚き', 'surprised', 'surprise'],
-  relaxed: ['にこり', 'にっこり', 'relaxed', 'calm'],
-}
-const BLINK_MORPHS = ['まばたき', '瞬き', 'blink', 'eyeblink']
-const MOUTH_MORPHS = ['あ', 'a', 'mouthopen', 'aa', 'jawopen']
-
-function normalizeName(name: string): string {
-  return name.trim().toLowerCase().replace(/\s+/g, '')
+  'gaze-up': { yaw: 0, pitch: -0.08, gazeX: 0, gazeY: 0.16 },
+  'gaze-away': { yaw: 0.22, pitch: 0, gazeX: 0.32, gazeY: 0 },
+  'gaze-down': { yaw: 0, pitch: 0.11, gazeX: 0, gazeY: -0.18 },
+  smile: { expression: 'happy', weight: 0.8, yaw: 0, pitch: 0, gazeX: 0, gazeY: 0 },
+  sigh: { expression: 'relaxed', weight: 0.45, yaw: -0.06, pitch: 0.04, gazeX: -0.08, gazeY: -0.05 },
+  nod: { yaw: 0, pitch: 0.13, gazeX: 0, gazeY: 0 },
 }
 
 function indexBones(root: THREE.Object3D): void {
@@ -182,15 +214,16 @@ function indexBones(root: THREE.Object3D): void {
   lastBoneOffset.clear()
   root.traverse((obj) => {
     if (!(obj instanceof THREE.Bone)) return
-    const key = normalizeName(obj.name)
+    const key = normalizeMorphName(obj.name)
     if (key) bones.set(key, obj)
   })
 }
 
 function revertBoneOffsets(): void {
   for (const [bone, offset] of lastBoneOffset) {
-    bone.rotation.y -= offset.yaw
-    bone.rotation.x -= offset.pitch
+    bone.rotation.x -= offset.x
+    bone.rotation.y -= offset.y
+    bone.rotation.z -= offset.z
   }
   lastBoneOffset.clear()
 }
@@ -204,7 +237,7 @@ function indexMorphs(root: THREE.Object3D): void {
       || !obj.morphTargetInfluences
     ) return
     for (const [name, index] of Object.entries(obj.morphTargetDictionary)) {
-      const key = normalizeName(name)
+      const key = normalizeMorphName(name)
       if (!key || typeof index !== 'number') continue
       const list = morphs.get(key) ?? []
       list.push({ mesh: obj, index })
@@ -213,25 +246,57 @@ function indexMorphs(root: THREE.Object3D): void {
   })
 }
 
-/** 找到任一别名对应的 morph 并写入；返回是否有命中。 */
-function setMorph(names: string[], value: number): boolean {
-  let hit = false
-  for (const name of names) {
-    const refs = morphs.get(normalizeName(name))
+/** 我们每帧亲自管理的 morph 通道；mixer 更新后先清零，避免 VMD 脸部动画残留半张脸。 */
+const MANAGED_MORPH_KEYS = new Set<string>(
+  [
+    ...Object.values(EXPRESSION_MORPHS).flat(),
+    ...BLINK_MORPHS,
+    ...BLINK_LEFT_MORPHS,
+    ...BLINK_RIGHT_MORPHS,
+    ...Object.values(MOUTH_VISEME_MORPHS).flat(),
+  ].map(normalizeMorphName),
+)
+
+function clearManagedMorphs(): void {
+  for (const key of MANAGED_MORPH_KEYS) {
+    const refs = morphs.get(key)
     if (!refs) continue
     for (const ref of refs) {
       const influences = ref.mesh.morphTargetInfluences
       if (!influences || ref.index < 0 || ref.index >= influences.length) continue
-      influences[ref.index] = value
-      hit = true
+      influences[ref.index] = 0
     }
   }
-  return hit
 }
 
-function getBone(names: string[]): THREE.Bone | null {
+/**
+ * 叠加 morph 权重。别名可能同时命中同一个通道（例如模型同时有 `あ` 和 `a`），
+ * 同一次调用内按 mesh+index 去重，避免张嘴幅度翻倍。
+ */
+function addMorph(names: readonly string[], value: number): void {
+  if (!Number.isFinite(value) || value <= 0) return
+  const seen = new Set<string>()
   for (const name of names) {
-    const bone = bones.get(normalizeName(name))
+    const refs = morphs.get(normalizeMorphName(name))
+    if (!refs) continue
+    for (const ref of refs) {
+      const influences = ref.mesh.morphTargetInfluences
+      if (!influences || ref.index < 0 || ref.index >= influences.length) continue
+      const id = `${ref.mesh.uuid}:${ref.index}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      influences[ref.index] = clamp01((influences[ref.index] ?? 0) + value)
+    }
+  }
+}
+
+function hasMorph(names: readonly string[]): boolean {
+  return names.some((name) => morphs.has(normalizeMorphName(name)))
+}
+
+function getBone(names: readonly string[]): THREE.Bone | null {
+  for (const name of names) {
+    const bone = bones.get(normalizeMorphName(name))
     if (bone) return bone
   }
   return null
@@ -255,8 +320,15 @@ function reframe(): void {
 }
 
 function disposeModel(): void {
+  for (const timer of pendingMotionStops) window.clearTimeout(timer)
+  pendingMotionStops.clear()
   mixer?.stopAllAction()
   mixer = null
+  activeAction = null
+  activeMotionUrl = ''
+  motionClips.clear()
+  motionActions.clear()
+  motionLoadToken += 1
   if (!currentRoot || !scene) return
   scene.remove(currentRoot)
   currentRoot.traverse((obj) => {
@@ -316,23 +388,68 @@ function onSceneReady(readyScene: THREE.Scene): void {
   if (props.modelUrl) void loadModel(props.modelUrl)
 }
 
+/** 淡出后延时 stop；直接 stop 会把还没淡完的动作掐掉，看到的就是硬切。 */
+function fadeOutAndStop(action: THREE.AnimationAction | null): void {
+  if (!action) return
+  const previous = switchMmdMotion(action, null, MOTION_FADE_SECONDS)
+  if (!previous) return
+  const timer = window.setTimeout(() => {
+    previous.stop()
+    pendingMotionStops.delete(timer)
+  }, MOTION_FADE_SECONDS * 1000 + 60)
+  pendingMotionStops.add(timer)
+}
+
+function activateMotion(url: string, action: THREE.AnimationAction): void {
+  if (activeMotionUrl === url && activeAction === action) return
+  fadeOutAndStop(activeAction)
+  switchMmdMotion(null, action, MOTION_FADE_SECONDS)
+  action.setLoop(THREE.LoopRepeat, Infinity)
+  activeAction = action
+  activeMotionUrl = url
+}
+
+/** 停止当前 VMD，回到程序化 idle；配置里 active_motion 清空时走这里。 */
+function stopMotion(): void {
+  if (!activeAction && !activeMotionUrl) return
+  fadeOutAndStop(activeAction)
+  activeAction = null
+  activeMotionUrl = ''
+}
+
 /** VMD 加载失败只影响动作，不能让角色白屏。 */
 async function loadMotion(root: THREE.Group, url: string): Promise<void> {
+  if (motionActions.has(url)) {
+    const cached = motionActions.get(url)
+    if (cached) activateMotion(url, cached)
+    return
+  }
+
+  const token = motionLoadToken
   try {
-    const loader = new MMDLoader()
-    if (props.mmd?.resource_path) {
-      loader.setResourcePath(toModelUrl(props.mmd.resource_path))
+    let clip = motionClips.get(url)
+    if (!clip) {
+      const loader = new MMDLoader()
+      if (props.mmd?.resource_path) {
+        loader.setResourcePath(toModelUrl(props.mmd.resource_path))
+      }
+      // three 0.169 的 MMDLoader 没有 loadAnimationAsync，只有回调式 loadAnimation。
+      // 旧版也存在于 vendor 中，别改成新版 API。
+      clip = await new Promise<THREE.AnimationClip>((resolve, reject) => {
+        loader.loadAnimation(toModelUrl(url), root, resolve, undefined, reject)
+      })
+      // 切模型 / 卸载期间回来的旧 clip 不能套到新骨骼上。
+      if (!clip || token !== motionLoadToken || currentRoot !== root) return
+      motionClips.set(url, clip)
     }
-    // three 0.169 的 MMDLoader 没有 loadAnimationAsync，只有回调式 loadAnimation。
-    // 旧版也存在于 vendor 中，别改成新版 API。
-    const clip = await new Promise<THREE.AnimationClip>((resolve, reject) => {
-      loader.loadAnimation(toModelUrl(url), root, resolve, undefined, reject)
-    })
-    if (!clip || currentRoot !== root) return
-    mixer = new THREE.AnimationMixer(root)
-    const action = mixer.clipAction(clip)
-    action.setLoop(THREE.LoopRepeat, Infinity)
-    action.reset().play()
+    if (!mixer) mixer = new THREE.AnimationMixer(root)
+    let action = motionActions.get(url)
+    if (!action) {
+      action = mixer.clipAction(clip)
+      action.setLoop(THREE.LoopRepeat, Infinity)
+      motionActions.set(url, action)
+    }
+    activateMotion(url, action)
   } catch (err) {
     console.warn('[MmdAvatar] VMD 动作加载失败，保留静态模型:', err)
   }
@@ -380,9 +497,22 @@ async function loadModel(url: string): Promise<void> {
     blinkProgress = -1
     nextBlinkAt = 1.2 + Math.random() * 2
     mouthIntensity = 0
+    viseme = 'neutral'
+    visemeWeightState.aa = 0
+    visemeWeightState.oh = 0
+    visemeWeightState.ee = 0
+    Object.assign(idlePoseTarget, NEUTRAL_MMD_POSE)
+    Object.assign(idlePoseCurrent, NEUTRAL_MMD_POSE)
+    idleTimer = 2.5 + Math.random() * 3
     activeCue = null
-    cueExpression = null
-    reactionExpression = null
+    cueTargetName = null
+    cueTargetWeight = 0
+    reactionTargetName = null
+    reactionTargetWeight = 0
+    reactionTimer = 0
+    Object.assign(baseExpressionWeights, zeroExpressionWeights())
+    Object.assign(cueExpressionWeights, zeroExpressionWeights())
+    Object.assign(reactionExpressionWeights, zeroExpressionWeights())
 
     root.updateMatrixWorld(true)
     requestAnimationFrame(() => {
@@ -404,7 +534,8 @@ async function loadModel(url: string): Promise<void> {
 
 function onPointerDown(): void {
   if (!props.enableClickReaction || !currentRoot) return
-  reactionExpression = 'surprised'
+  reactionTargetName = 'surprised'
+  reactionTargetWeight = 0.75
   reactionTimer = 0.65
   blinkProgress = 0
   emit('avatarClick')
@@ -412,63 +543,119 @@ function onPointerDown(): void {
 
 function playCue(kind: AvatarCueKind): void {
   activeCue = { kind, startedAt: performance.now() }
-  cueExpression = CUE_SPECS[kind].expression ?? null
+  const spec = CUE_SPECS[kind]
+  cueTargetName = spec.expression ?? null
+  cueTargetWeight = spec.weight ?? 0
 }
 
 function clearCue(): void {
   activeCue = null
-  cueExpression = null
+  cueTargetName = null
+  cueTargetWeight = 0
+}
+
+/** 把某一层表情权重平滑到目标表情；其余通道平滑回 0。 */
+function smoothExpressionLayer(
+  layer: ExpressionWeights,
+  targetName: AvatarExpression | null,
+  targetWeight: number,
+  delta: number,
+): void {
+  for (const key of Object.keys(layer) as AvatarExpression[]) {
+    layer[key] = smoothTowards(layer[key], key === targetName ? targetWeight : 0, delta, 0.14)
+  }
+}
+
+/** 左右眼 morph 都有时用 4% 差异，否则落到通用眨眼 / 单侧 morph，绝不漏掉一只眼。 */
+function applyBlink(value: number): void {
+  const left = hasMorph(BLINK_LEFT_MORPHS)
+  const right = hasMorph(BLINK_RIGHT_MORPHS)
+  const combined = hasMorph(BLINK_MORPHS)
+  if (left && right) {
+    addMorph(BLINK_LEFT_MORPHS, clamp01(value * 1.04))
+    addMorph(BLINK_RIGHT_MORPHS, clamp01(value * 0.96))
+    return
+  }
+  if (combined) addMorph(BLINK_MORPHS, value)
+  if (left) addMorph(BLINK_LEFT_MORPHS, clamp01(value * 1.02))
+  if (right) addMorph(BLINK_RIGHT_MORPHS, clamp01(value * 0.98))
+}
+
+/** 三档嘴型：缺 oh/ee morph 的模型回落到 aa，嘴不会「只张不闭」。 */
+function applyViseme(delta: number): void {
+  viseme = visemeFromIntensity(mouthIntensity)
+  const target = visemeWeights(mouthIntensity, viseme)
+  for (const key of ['aa', 'oh', 'ee'] as const) {
+    visemeWeightState[key] = smoothTowards(visemeWeightState[key], target[key], delta, 0.05)
+  }
+  const hasAa = hasMorph(MOUTH_VISEME_MORPHS.aa)
+  const hasOh = hasMorph(MOUTH_VISEME_MORPHS.oh)
+  const hasEe = hasMorph(MOUTH_VISEME_MORPHS.ee)
+  if (hasAa) addMorph(MOUTH_VISEME_MORPHS.aa, visemeWeightState.aa)
+  if (hasOh) addMorph(MOUTH_VISEME_MORPHS.oh, visemeWeightState.oh)
+  else if (hasAa) addMorph(MOUTH_VISEME_MORPHS.aa, visemeWeightState.oh * 0.6)
+  if (hasEe) addMorph(MOUTH_VISEME_MORPHS.ee, visemeWeightState.ee)
+  else if (hasAa) addMorph(MOUTH_VISEME_MORPHS.aa, visemeWeightState.ee * 0.4)
 }
 
 /** 每帧在 mixer 之后叠加：VMD 动画不会盖掉表情 / 嘴型 / cue。 */
 function applyAnimations(delta: number): void {
   if (!currentRoot) return
 
-  // 基础表情缓动
-  for (const key of Object.keys(expressionWeights) as AvatarExpression[]) {
-    const target = key === activeExpression && activeExpression !== 'neutral'
-      ? activeExpressionWeight
-      : 0
-    expressionWeights[key] += (target - expressionWeights[key]) * 0.08
-  }
-  const override = reactionExpression ?? cueExpression
-  for (const key of Object.keys(expressionWeights) as AvatarExpression[]) {
+  // ① 清掉 VMD 写过的脸部 morph，再按我们的层级重算，避免半张脸残留。
+  clearManagedMorphs()
+
+  // ② 三层表情：基础 → cue → 点击反应，各自平滑后再混合。
+  smoothExpressionLayer(baseExpressionWeights, activeExpression, activeExpressionWeight, delta)
+  smoothExpressionLayer(cueExpressionWeights, cueTargetName, cueTargetWeight, delta)
+  smoothExpressionLayer(reactionExpressionWeights, reactionTargetName, reactionTargetWeight, delta)
+  const finalExpressions = blendMmdExpressions(
+    baseExpressionWeights,
+    reactionExpressionWeights,
+    cueExpressionWeights,
+  )
+  for (const key of Object.keys(finalExpressions) as AvatarExpression[]) {
     if (key === 'neutral') continue
-    const aliases = EXPRESSION_MORPHS[key]
-    const weight = key === override
-      ? (key === reactionExpression ? 0.75 : 0.8)
-      : expressionWeights[key] * (override ? 0.15 : 1)
-    setMorph(aliases, weight)
+    addMorph(EXPRESSION_MORPHS[key], finalExpressions[key])
   }
 
-  // 眨眼：150ms smoothstep，带随机间隔
+  // ③ 眨眼：150ms smoothstep；18% 概率连眨，左右眼强度差 4%。
   if (blinkProgress < 0) {
     if (clockElapsed >= nextBlinkAt) blinkProgress = 0
   } else {
     blinkProgress += delta / 0.15
-    const t = blinkProgress < 0.5
-      ? blinkProgress * 2
-      : Math.max(0, (1 - blinkProgress) * 2)
-    setMorph(BLINK_MORPHS, t * t * (3 - 2 * t))
+    applyBlink(blinkEnvelope(blinkProgress))
     if (blinkProgress >= 1) {
       blinkProgress = -1
-      nextBlinkAt = clockElapsed + 2 + Math.random() * 4
+      nextBlinkAt = clockElapsed + nextBlinkDelay(Math.random, Math.random() < 0.18)
     }
   }
 
-  setMorph(MOUTH_MORPHS, mouthIntensity)
+  applyViseme(delta)
 
   if (reactionTimer > 0) {
     reactionTimer -= delta
-    if (reactionTimer <= 0) reactionExpression = null
+    if (reactionTimer <= 0) {
+      reactionTargetName = null
+      reactionTargetWeight = 0
+    }
   }
 
-  // 骨骼：有 VMD 时叠加在动画之上；没有时用基准欧拉角 + 呼吸/跟随。
-  const head = getBone(['頭', 'head'])
-  const neck = getBone(['首', 'neck'])
-  const upper = getBone(['上半身', 'upperbody'])
+  // ④ idle 姿势：有 VMD 时降权，没 VMD 时接管全身。
+  idleTimer -= delta
+  if (idleTimer <= 0) {
+    Object.assign(idlePoseTarget, pickMmdIdlePose())
+    idleTimer = 3.5 + Math.random() * 5.5
+  }
+  Object.assign(idlePoseCurrent, advanceMmdIdlePose(idlePoseCurrent, idlePoseTarget, delta))
+  const idleWeight = activeAction ? IDLE_WEIGHT_WITH_MOTION : 1
+  const pose = idlePoseCurrent
+
+  // ⑤ cue 包络：头颈 + 视线都用 sin 淡入淡出。
   let cueYaw = 0
   let cuePitch = 0
+  let cueGazeX = 0
+  let cueGazeY = 0
   if (activeCue) {
     const elapsed = performance.now() - activeCue.startedAt
     if (elapsed >= CUE_DURATION_MS) clearCue()
@@ -477,28 +664,61 @@ function applyAnimations(delta: number): void {
       const spec = CUE_SPECS[activeCue.kind]
       cueYaw = spec.yaw * cueEnv
       cuePitch = spec.pitch * cueEnv
+      cueGazeX = spec.gazeX * cueEnv
+      cueGazeY = spec.gazeY * cueEnv
     }
   }
 
   const followX = props.enableBodyFollow ? gazeX * 0.12 : 0
   const followY = props.enableBodyFollow ? gazeY * 0.08 : 0
   const breath = Math.sin(clockElapsed * 1.1) * 0.018
-
-  const applyBone = (bone: THREE.Bone | null, yaw: number, pitch: number) => {
+  const applyBone = (bone: THREE.Bone | null, x: number, y: number, z: number) => {
     if (!bone) return
-    bone.rotation.y += yaw
-    bone.rotation.x += pitch
-    lastBoneOffset.set(bone, { yaw, pitch })
+    bone.rotation.x += x
+    bone.rotation.y += y
+    bone.rotation.z += z
+    lastBoneOffset.set(bone, { x, y, z })
   }
-  applyBone(head, followX + cueYaw, followY + cuePitch)
-  applyBone(neck, (followX + cueYaw) * 0.35, (followY + cuePitch) * 0.3)
-  applyBone(upper, followX * 0.2, breath)
+
+  applyBone(getBone(['頭', 'head']),
+    (followY + cuePitch) * 0.55 + pose.headPitch * idleWeight + breath * 0.3,
+    followX + cueYaw + pose.headYaw * idleWeight,
+    0)
+  applyBone(getBone(['首', 'neck']),
+    (followY + cuePitch) * 0.3 + pose.headPitch * 0.3 * idleWeight,
+    (followX + cueYaw) * 0.35 + pose.headYaw * 0.35 * idleWeight,
+    0)
+  applyBone(getBone(['上半身', 'upperbody']),
+    breath * idleWeight,
+    pose.bodyYaw * idleWeight + followX * 0.2,
+    pose.bodyRoll * idleWeight)
+  applyBone(getBone(['下半身', 'lowerbody']),
+    breath * 0.4 * idleWeight,
+    pose.bodyYaw * 0.6 * idleWeight,
+    pose.weight * 0.045 * idleWeight)
+
+  // 肩 / 手臂幅度刻意压得很小：MMD 骨骼轴向因模型而异，宁可少动也别穿模。
+  const armOpen = pose.armOpen * idleWeight
+  const armBend = pose.armBend * idleWeight
+  const armSwing = pose.armSwing * idleWeight
+  // 有 VMD 时手臂交给动作；没 VMD 时把 T-pose 压成自然下垂的 A-pose。
+  const armRestWeight = activeAction ? 0 : 1
+  applyBone(getBone(['左肩', 'leftshoulder']), 0, 0, armOpen * 0.25 + breath * 0.3)
+  applyBone(getBone(['右肩', 'rightshoulder']), 0, 0, -armOpen * 0.25 - breath * 0.3)
+  applyBone(getBone(['左腕', 'leftarm']),
+    armSwing, 0, MMD_ARM_REST_Z.left * armRestWeight + armOpen * 0.45 + breath * 0.05)
+  applyBone(getBone(['右腕', 'rightarm']),
+    armSwing, 0, MMD_ARM_REST_Z.right * armRestWeight - armOpen * 0.45 - breath * 0.05)
+  applyBone(getBone(['左ひじ', 'leftelbow']),
+    armBend * 0.5, 0, MMD_ELBOW_REST_Z.left * armRestWeight)
+  applyBone(getBone(['右ひじ', 'rightelbow']),
+    -armBend * 0.5, 0, MMD_ELBOW_REST_Z.right * armRestWeight)
 
   if (props.enableGazeControl) {
-    const eyeYaw = gazeX * 0.12
-    const eyePitch = gazeY * 0.08
-    applyBone(getBone(['左目', 'lefteye']), eyeYaw, eyePitch)
-    applyBone(getBone(['右目', 'righteye']), eyeYaw, eyePitch)
+    const eyeYaw = gazeX * 0.12 + cueGazeX
+    const eyePitch = gazeY * 0.08 + cueGazeY
+    applyBone(getBone(['左目', 'lefteye']), eyePitch, eyeYaw, 0)
+    applyBone(getBone(['右目', 'righteye']), eyePitch, eyeYaw, 0)
   }
 }
 
@@ -529,10 +749,13 @@ watch(
   () => props.mmd?.active_motion,
   (url) => {
     const root = currentRoot
-    if (!url || !root) return
-    mixer?.stopAllAction()
-    mixer = null
-    void loadMotion(root, url)
+    if (!root) return
+    const motion = url || props.mmd?.motions?.[0]
+    if (!motion) {
+      stopMotion()
+      return
+    }
+    void loadMotion(root, motion)
   },
 )
 
@@ -593,6 +816,14 @@ defineExpose({
   getExpression: () => activeExpression,
   playCue,
   getActiveCue: () => activeCue?.kind ?? null,
+  /** 真浏览器验收用：看动作是否真的在播、嘴型和 cue 当前落到哪一档。 */
+  getAnimationState: () => ({
+    motion: activeMotionUrl,
+    hasMotion: !!activeAction,
+    idleWeight: activeAction ? IDLE_WEIGHT_WITH_MOTION : 1,
+    viseme,
+    cue: activeCue?.kind ?? null,
+  }),
   updateGazePosition: (x: number, y: number) => {
     gazeX = Math.max(-1, Math.min(1, (x - 0.5) * 2))
     gazeY = Math.max(-1, Math.min(1, (0.5 - y) * 2))

@@ -166,6 +166,13 @@ interface AvatarHandle {
   updateGazePosition?: (x: number, y: number) => void
   clearGazeMouse?: () => void
   updateInputState?: (focused: boolean, hasContent: boolean) => void
+  getAnimationState?: () => {
+    motion: string
+    hasMotion: boolean
+    idleWeight: number
+    viseme: string
+    cue: string | null
+  }
 }
 
 const avatarRef = ref<AvatarHandle | null>(null)
@@ -322,6 +329,8 @@ defineExpose({
   activeModelUrl: () => activeModelUrl.value,
   /** 当前表情与来源（供 UI / 测试断言） */
   currentExpression: () => resolvedExpression.value,
+  /** MMD 动作 / 表情状态（供真浏览器验收；VRM 分支没有则为空对象） */
+  animationState: () => avatarRef.value?.getAnimationState?.() ?? null,
 })
 </script>
 

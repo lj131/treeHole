@@ -57,7 +57,9 @@ test.describe('聊天页朗读', () => {
     test.skip(!(await login(page)), `后端不可用：${API_BASE}`)
 
     await page.goto('/#/chat')
-    const toggle = page.locator('.read-aloud-toggle')
+    // 朗读开关在头部工具栏里。标题会随开关状态变（开启/关闭自动朗读），
+    // 所以按「自动朗读」这个稳定片段定位，别写死 class 或完整标题。
+    const toggle = page.locator('button[title*="自动朗读"]')
     await expect(toggle).toBeVisible({ timeout: 20_000 })
     await expect(toggle).not.toHaveClass(/active/)
 
