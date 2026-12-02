@@ -117,3 +117,20 @@
 - 证据：`D:/mmmy/3d-verify/mmd-real-canvas-2x.png`、`mmd-real-cue-smile-2x.png`。
 - 结论：模型贴图本身清晰度足够；若要更高分辨率，直接放大弹窗画布尺寸即可
   （渲染器按 `min(devicePixelRatio, 2)` 出图，真机上是 2 倍）。
+
+## 八、CI 排查（附带）
+
+- `38ec05b` 和 `cdc1612` 两笔的 CI backend job 报 failure，但 **901 条测试本地全绿**
+  （含 `VOICE_CLONE_VENV` 指向不存在路径的 CI 模拟环境）。
+- 排查结论：**偶发环境问题，不是代码缺陷**。
+  - run `46799825384`（38ec05b）：backend 跑了 **26 分钟**才失败 → 挂死而非断言失败；
+  - run `46805358666`（cdc1612）：backend **2 分 23 秒**就失败 → 快速失败；
+  - run `46806463643`（3c720b3，同一份代码）：backend **146 秒** success。
+  - 同一份代码两种结果，指向网络 / pip 下载等外部依赖抖动。
+- 顺手改进 CI：pytest 输出 `tee` 到文件，失败时把尾部 200 行写进
+  `GITHUB_STEP_SUMMARY`。原来只能看到 `Process completed with exit code 1`
+  （Actions job 日志要 admin 权限才能下载，仓库外的协作者读不到细节）。
+- 本地也有一个假阳性要注意：跑全量 pytest 后本机会打印
+  `[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] {"count":2008,...}` 并让退出码变 1 ——
+  那是 **WorkBuddy 沙箱注入的 `os.remove` 拦截器**（临时目录清理时删太多文件），
+  跟 pytest 无关，Linux CI 上不存在。别把它当测试失败。

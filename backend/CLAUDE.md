@@ -77,6 +77,13 @@ pytest -k relationship        # 按名筛选
 - **作用域**：`client` / `fake_deepseek` / `disable_rag` / `admin_token` 是 session 级（整会话一个 TestClient lifespan，避免反复 start/stop lifespan 时 TTS 队列任务残留卡死）；`tmp_data_dir` / `approved_user` 是 function 级。
 - 覆盖：纯逻辑单测（query_classifier / relationship_level / memory_defaults / story_migration / self_awareness_tracking / prompt_sections / utils / **model3d**）+ API 集成（health / auth 注册登录审批 / 角色切换 / chat mock LLM / 角色访问隔离逻辑 / **3D 模型上传·配置·删除**）。
 - **3D 模型测试**：`tests/test_model3d.py`（纯函数：格式判定 / MMD 资源校验与安全路径 / clamp）+ `tests/test_mmd_archive.py`（zip 编码还原、嵌套目录、路径穿越、符号链接、重复路径、多模型、限额、idle 优选）+ `tests/test_model3d_api.py`（VRM/glTF 上传、MMD 手动/zip 整包落盘与相对路径保留、非法扩展名/路径穿越不留残渣、超限拒绝、重复上传清旧 bundle、配置 clamp 与 `mmd.active_motion` 局部更新、删除清理、外链不误删、权限 403）。注意 `tmp_data_dir` 的 cwd 隔离：模型落盘路径是相对的 `data/models`，断言走 `Path("data/models")`；MMD bundle 用 `_bundle_dirs()` 列目录。
+- **本地跑全量 pytest 的假失败**：退出码 1 但 901 条全绿时，看最后一行是不是
+  `[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] {"count":2008,...}` ——
+  那是 WorkBuddy 沙箱注入的 `os.remove` 拦截器（pytest 清临时目录时删太多文件），
+  **不是测试失败**，Linux CI 上不存在。别照着它去查代码。
+- **Actions job 日志要 admin 权限**才能下载，仓库外的协作者只能看到
+  `Process completed with exit code 1`。CI 已把 pytest 输出写进 `GITHUB_STEP_SUMMARY`，
+  失败时直接读 job summary（`curl .../check-runs/{id}/annotations` 或网页上的 Summary）。
 
 #### 经理级要求（2026-10-14 起立，写测试前读）
 
