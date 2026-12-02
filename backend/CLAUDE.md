@@ -498,7 +498,8 @@ Character definitions in `data/characters/{id}.json` are static (read-only after
 - **大小上限**：默认 64MB，环境变量 `MODEL_MAX_MB` 可覆盖（`model3d.max_model_bytes()`）。
 - **旧文件清理**：重新上传时删除上一个由本服务托管的文件；`_delete_managed_model_assets()` 连 MMD 贴图/动作和资源目录一起清，`_delete_managed_model_file()` 只处理 `/models/` 前缀且只取 basename（天然防目录穿越），外链 URL 一律不动。
 - **MMD 整包上传**：`validate_upload()` 只认 `.pmx/.pmd` 为合法 MMD 模型，单文件接口会直接拒绝并提示改走 `/character/model/mmd`；贴图（`.png/.jpg/.jpeg/.bmp/.tga/.spa/.sph`）与动作（`.vmd`）各自校验扩展名和大小，路径经 `safe_asset_path()` 拒绝绝对路径 / `..` / 盘符。任何一步失败都会清掉整个 bundle，不留半成品。
-- **zip 解压是安全边界**（`funcation/mmd_archive.py`）：只解压模型/贴图/动作三类资源，跳过 `readme`、`__MACOSX`、`.DS_Store`；拒绝加密条目、符号链接、路径穿越、重复路径、空文件、多模型；压缩包大小、解压总量、条目数都有上限，按块写入并实时计数（`ZipInfo.file_size` 可伪造）。`decode_zip_name()` 处理没有 UTF-8 标志位的老 zip（cp437 → UTF-8 / Shift-JIS / GBK）。
+- **zip 解压是安全边界**（`funcation/mmd_archive.py`）：只解压模型/贴图/动作三类资源，跳过 `readme`、`__MACOSX`、`.DS_Store`；拒绝加密条目、符号链接、路径穿越、重复路径、空文件、多模型；压缩包大小、解压总量、条目数都有上限，按块写入并实时计数（`ZipInfo.file_size` 可伪造）。
+- **`decode_zip_name()` 必须按结果打分，不能"先试先赢"**：没有 UTF-8 标志位的老 zip 由 Python 按 cp437 解码，要还原成原始字节再猜编码。**Shift-JIS 的 0xA1–0xDF 是单字节半角片假名区**，几乎任何 GBK 双字节都能被它"成功"解码 —— 「发」`0xB7 0xA2` → `ｷ｢`、「肌」`0xBC 0xA1` → `ｼ｡`。所以按 UTF-8 → Shift-JIS → GBK 顺序取第一个成功的，GBK 分支永远走不到，实测后果是神里绫华.zip 的 `tex/发.png`、`tex/肌.png` 落盘成乱码、PMX 引用对不上 → 头发和皮肤贴图 404（2026-12-02）。现在按解码结果打分：CJK 汉字/假名 +3、半角片假名 -3、控制字符 -50，同分保留先试的编码。回归测试见 `test_mmd_archive.py::test_decode_zip_name_gbk_beats_shift_jis_halfwidth`。
 - **模型可能在子目录**：`resource_path` 取模型所在目录而不是 bundle 根目录，否则 `MyModel/model.pmx` 引用 `tex/body.png` 会 404。`pick_active_motion()` 优先选 idle/待機/loop 动作。
 - **配置局部更新要深合并**：`PATCH /character/model/config` 传 `mmd.active_motion` 时若整体替换 `mmd`，会把 `resource_path` / `motions` 冲掉；`api.py` 里对 `mmd` 做了一层浅 merge。
 - **权限**：与头像一致，走 `_load_owned_character()`（`character_id` 可选，缺省用该用户当前角色）→ `_check_character_access()`；读取只需 `require_auth`，上传/改配置/删除需要 `require_approved`。

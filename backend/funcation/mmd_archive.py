@@ -65,8 +65,16 @@ def decode_zip_name(name: str, flag_bits: int = 0) -> str:
     """还原 zip 里的文件名。
 
     Python 对没有 UTF-8 标志位的条目按 cp437 解码，日文/中文 zip 会变成乱码。
-    这里把 cp437 还原成原始字节，再依次尝试 UTF-8 / Shift-JIS / GBK。
-    有 UTF-8 标志位时直接信任 zipfile 的结果。
+    这里把 cp437 还原成原始字节，再在 UTF-8 / Shift-JIS / GBK 里挑**最可信**的。
+
+    **不能简单按顺序取第一个成功的编码**。Shift-JIS 的 0xA1–0xDF 是单字节
+    半角片假名区，几乎任何 GBK 双字节都能被它"成功"解码 —— 实测「发」的
+    GBK 是 `0xB7 0xA2`，Shift-JIS 会读成 `ｷ｢`；「肌」的 `0xBC 0xA1` 读成 `ｼ｡`。
+    先试 Shift-JIS 就永远走不到 GBK 分支，贴图全部 404（2026-12-02 实测
+    神里绫华.zip 的 `tex/发.png` / `tex/肌.png` 就是这么丢的）。
+
+    所以改成按解码结果**打分**：真实汉字/假名加分，半角片假名（误解码的
+    典型特征）扣分，控制字符重扣。同分时保持 UTF-8 > Shift-JIS > GBK 的顺序。
     """
     if flag_bits & 0x800:
         return name
@@ -74,14 +82,45 @@ def decode_zip_name(name: str, flag_bits: int = 0) -> str:
         raw = name.encode("cp437")
     except UnicodeEncodeError:
         return name
+
+    best: tuple[int, str] | None = None
     for encoding in ("utf-8", "shift_jis", "gbk"):
         try:
             decoded = raw.decode(encoding)
         except UnicodeDecodeError:
             continue
-        if decoded and "\x00" not in decoded:
-            return decoded
-    return name
+        if not decoded or "\x00" in decoded:
+            continue
+        score = _decoded_name_score(decoded)
+        # 严格大于才替换：同分保留先试的编码（UTF-8 优先）
+        if best is None or score > best[0]:
+            best = (score, decoded)
+    return best[1] if best else name
+
+
+#: Shift-JIS 的半角片假名区（U+FF61–U+FF9F）。误把 GBK 当 Shift-JIS 解码时，
+#: 结果会整段落在这里，是识别误解码最可靠的信号。
+_HALFWIDTH_KATAKANA = range(0xFF61, 0xFFA0)
+
+
+def _decoded_name_score(text: str) -> int:
+    """给解码结果打分：越高越像真实文件名。"""
+    score = 0
+    for ch in text:
+        code = ord(ch)
+        if code < 0x80:  # ASCII：中性
+            continue
+        if code in _HALFWIDTH_KATAKANA:
+            score -= 3  # 误解码的典型特征
+        elif 0x3040 <= code <= 0x30FF:  # 平假名 / 全角片假名
+            score += 3
+        elif 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:  # CJK 汉字
+            score += 3
+        elif 0xFF01 <= code <= 0xFF60 or 0xFFA0 <= code <= 0xFFEF:  # 全角符号
+            score += 1
+        elif code < 0x20 or 0xE000 <= code <= 0xF8FF:  # 控制字符 / 私用区
+            score -= 50
+    return score
 
 
 def _normalize_entry_name(name: str) -> str:

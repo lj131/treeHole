@@ -13,7 +13,6 @@
 import { ref, onMounted, onBeforeUnmount, watch, computed } from 'vue';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   EffectComposer,
@@ -25,6 +24,7 @@ import {
 import { ParticleField } from './ParticleField';
 import { computeFraming, type Framing } from '@/utils/avatar3d';
 import { createNightBackgroundTexture } from './sceneBackground';
+import { createStudioEnvironment } from './studioEnvironment';
 
 export type { Framing };
 
@@ -44,6 +44,15 @@ interface Props {
   enableGroundShadow?: boolean;
   /** 接触阴影浓度 0–1 */
   groundShadowOpacity?: number;
+  /**
+   * 光照强度倍率，默认 1（原始强度）。
+   *
+   * 为什么需要这个：MMD 走 `MeshStandardMaterial`（物理光照，BRDF 里除以 π），
+   * 同样的 intensity 比 Lambert/MToon 暗一档；VRM 走 MToon，对光照响应完全
+   * 不同，加倍会直接过曝成一片白（2026-12-02 实测）。
+   * 所以只有 MMD 传 >1 的值，VRM 保持默认。
+   */
+  lightScale?: number;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -56,7 +65,10 @@ const props = withDefaults(defineProps<Props>(), {
   enableParticles: true,
   framing: 'full',
   enableGroundShadow: true,
-  groundShadowOpacity: 0.22,
+  // 深色卡片上阴影本来就难看清（背景 #1e1a2e 和纯黑只差 30 级亮度），
+  // 0.4 几乎看不见、人物像浮空；0.7 才看得出"踩在卡片上"。
+  groundShadowOpacity: 0.7,
+  lightScale: 1,
 });
 
 /**
@@ -128,6 +140,9 @@ const initScene = () => {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  // 曝光保持 1.0：它是**全局**的，会把背景一起提亮。
+  // MMD 需要更亮的画面时用 `lightScale`（只作用于灯光和环境），
+  // 不要动这里 —— 否则 VRM 和背景会一起过曝。
   renderer.toneMappingExposure = 1.0;
 
   // 启用阴影增强立体感
@@ -157,17 +172,23 @@ const initScene = () => {
 
   setupLights();
 
-  // 添加接收阴影的地面（增强立体感和空间定位）
+  // 添加接收阴影的地面（增强立体感和空间定位）。
+  // 用 1×1 的平面 + 缩放，而不是固定 10×10：阴影相机的视野只有模型周围
+  // 那么大，平面远超视野时，视野外会采样到 shadow map 的边缘值，
+  // 整块地面被判定成阴影，画面上就是一坨方形暗斑（2026-12-02 实测）。
   if (props.enableGroundShadow) {
-    const groundGeometry = new THREE.PlaneGeometry(10, 10);
-    const groundMaterial = new THREE.ShadowMaterial({
+    const groundGeometry = new THREE.PlaneGeometry(1, 1);
+    const groundMaterial = new THREE.MeshBasicMaterial({
+      map: createContactShadowTexture(),
+      transparent: true,
       opacity: props.groundShadowOpacity,
-      color: 0x000000,
+      // 不写深度：阴影只是贴在脚下的一层暗影，不该参与遮挡判断
+      depthWrite: false,
     });
     const ground = new THREE.Mesh(groundGeometry, groundMaterial);
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = 0;
-    ground.receiveShadow = true;
+    ground.renderOrder = -1;
     ground.name = '__ground_shadow__';
     scene.add(ground);
     groundShadow = ground;
@@ -207,13 +228,16 @@ const setupLights = () => {
   if (!scene) return;
 
   const currentScene = scene; // Capture non-null reference
+  // MMD 的 PBR 材质需要更强的光；VRM 的 MToon 用原始强度（默认 1）。
+  const scale = Math.max(0.1, props.lightScale);
 
-  // 基础环境光（降低强度，让 HDRI 主导）
-  const ambientLight = new THREE.AmbientLight(0xffffff, 0.38);
+  // 环境光刻意压低：它不分方向，给多了会把所有明暗交界抹平，
+  // 人物立刻变"纸片"。但也不能压到 0 —— 全靠 IBL 时暗部会脏。
+  const ambientLight = new THREE.AmbientLight(0xffffff, 0.2 * scale);
   currentScene.add(ambientLight);
 
   // 三点布光增强立体感
-  const keyLight = new THREE.DirectionalLight(0xfff5e6, 1.35);
+  const keyLight = new THREE.DirectionalLight(0xfff5e6, 1.35 * scale);
   keyLight.position.set(2.5, 4, 3);
   keyLight.castShadow = true;
   // 2048 + 贴紧包围盒的阴影相机 = 脚下那圈接触阴影够实、又不至于糊成一片灰
@@ -227,60 +251,81 @@ const setupLights = () => {
   currentScene.add(keyLight);
   keyLightRef = keyLight;
 
-  const fillLight = new THREE.DirectionalLight(0xd6e8ff, 0.45);
+  // 补光：中性偏暖。之前用冷蓝，人脸会被压成灰白色 —— 真人皮肤需要暖调。
+  const fillLight = new THREE.DirectionalLight(0xe6ecff, 0.45 * scale);
   fillLight.position.set(-3, 1.6, 2.2);
   currentScene.add(fillLight);
 
   // 轮廓光：从后上方打，给头发/肩线勾一圈亮边，人物才"立"得起来
-  const rimLight = new THREE.DirectionalLight(0xffe9d6, 0.9);
+  const rimLight = new THREE.DirectionalLight(0xffe9d6, 0.9 * scale);
   rimLight.position.set(-1.6, 3.2, -3.4);
   currentScene.add(rimLight);
 
   // 地面反弹光：从下往上补一点，避免下巴/脖子死黑
-  const bounceLight = new THREE.DirectionalLight(0xc9b8ff, 0.18);
+  const bounceLight = new THREE.DirectionalLight(0xc9b8ff, 0.18 * scale);
   bounceLight.position.set(0.4, -2, 1.2);
   currentScene.add(bounceLight);
 
-  // 环境贴图第一步：本地程序化生成（RoomEnvironment），立刻可用。
-  // 之前只挂外链 HDRI —— CDN 一慢或一被墙，scene.environment 就是 null，
-  // 所有 PBR 材质退化成"只有直射光"，人物发灰发平，而且首帧要等好几秒。
-  const roomEnv = new RoomEnvironment();
-  const pmrem = new THREE.PMREMGenerator(renderer as THREE.WebGLRenderer);
-  const roomEnvTexture = pmrem.fromScene(roomEnv, 0.04).texture;
-  roomEnv.dispose();
-  pmrem.dispose();
-  currentScene.environment = roomEnvTexture;
-  currentScene.environmentIntensity = 0.8;
-  envTextureRef = roomEnvTexture;
+  // 环境贴图：程序化摄影棚（有方向的主光/补光/轮廓光）。
+  //
+  // 之前这里还会再挂一个外链 HDRI（polyhaven）做"升级"，已经去掉：
+  // 1. 本机/内网经常 404，每次首屏都要等一次网络超时才 fallback；
+  // 2. 生产环境可能被墙，等于把首屏观感押在一个外部 CDN 上；
+  // 3. 程序化摄影棚的方向性本来就比写实天空照更适合人像（后者偏冷偏蓝）。
+  // 生成失败才退回 RoomEnvironment（均匀白光，仅作兜底）。
+  const studioEnvTexture = createStudioEnvironment(renderer as THREE.WebGLRenderer);
+  if (studioEnvTexture) {
+    currentScene.environment = studioEnvTexture;
+    // 基准 0.8 是 MToon 时代的合适值；MMD 靠 lightScale 一起放大
+    currentScene.environmentIntensity = 0.8 * scale;
+    envTextureRef = studioEnvTexture;
+  } else {
+    const roomEnv = new RoomEnvironment();
+    const pmrem = new THREE.PMREMGenerator(renderer as THREE.WebGLRenderer);
+    const roomEnvTexture = pmrem.fromScene(roomEnv, 0.04).texture;
+    roomEnv.dispose();
+    pmrem.dispose();
+    currentScene.environment = roomEnvTexture;
+    currentScene.environmentIntensity = 0.8 * scale;
+    envTextureRef = roomEnvTexture;
+  }
+};
 
-  // 环境贴图第二步：外链 HDRI 加载成功后升级成更真实的天空环境；
-  // 失败就保持 RoomEnvironment，画面依然成立（不会白也不会黑）。
-  // **只用于 scene.environment，绝不再当 scene.background** —— 写实天空照当背景
-  // 会让人物像站在大白天里，且高饱和的蓝跟暗色 UI 打架。
-  const rgbeLoader = new RGBELoader();
-  rgbeLoader.load(
-    'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/puresky_1k.hdr',
-    (texture) => {
-      texture.mapping = THREE.EquirectangularReflectionMapping;
-      currentScene.environment = texture;
-      currentScene.environmentIntensity = 0.8;
+/**
+ * 接触阴影贴图：脚下那团柔和的椭圆暗影。
+ *
+ * 为什么不用 `ShadowMaterial`（真实投影）：
+ * 真实投影是**斜光打出来的长影子**，在纯色卡片上会拖出很远、边缘一条硬线，
+ * 看着像贴了块黑纸；`ShadowMaterial` 又不支持 alphaMap，没法柔化边缘。
+ * 卡片场景里要的其实是"接触阴影"—— 一团贴着脚底的柔和暗影，它的作用是
+ * 让角色"站"在卡片上，而不是还原物理光照。
+ */
+const createContactShadowTexture = (size = 256): THREE.Texture | null => {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
 
-      // 换掉旧的环境贴图，避免显存泄漏
-      envTextureRef?.dispose();
-      envTextureRef = texture;
-    },
-    undefined,
-    (error) => {
-      console.warn('[ThreeScene] HDRI 加载失败，继续用程序化环境贴图:', error);
-    }
-  );
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, 'rgba(0,0,0,0.95)');
+  g.addColorStop(0.35, 'rgba(0,0,0,0.62)');
+  g.addColorStop(0.66, 'rgba(0,0,0,0.22)');
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  return texture;
 };
 
 /**
  * 把主光的阴影相机贴合模型包围盒。
  * 不这么做的话默认阴影相机覆盖范围过大，接触阴影会糊成一片灰。
  */
-const fitShadowCamera = (box: THREE.Box3) => {
+const fitShadowCamera = (box: THREE.Box3): void => {
   const light = keyLightRef;
   if (!light) return;
 
@@ -298,9 +343,13 @@ const fitShadowCamera = (box: THREE.Box3) => {
   cam.updateProjectionMatrix();
 
   // 让主光始终从模型斜上方指向模型中心。
-  // 高度分量刻意压得比水平分量大得多 —— 光越接近头顶，投影越收在脚下，
+  // 高度分量要压得比水平分量大 —— 光越接近头顶，投影越收在脚下，
   // 才是"接触阴影"；光一低，投影就拖成一条长影子，人物看着像站在地板上。
-  const dir = new THREE.Vector3(0.28, 1, 0.34).normalize();
+  //
+  // 但**不能纯头顶**：原来用 (0.28, 1, 0.34)，y 归一化后占 0.9，
+  // 正对镜头的脸只吃到 0.31 的入射角，脸就一直是灰的（2026-12-02 实测）。
+  // 折中到 (0.34, 0.95, 0.42)：正面受光够脸亮起来，仰角仍够高、影子收在脚边。
+  const dir = new THREE.Vector3(0.34, 0.95, 0.42).normalize();
   light.position.copy(center).addScaledVector(dir, radius * 3.2);
 
   // DirectionalLight.target 必须挂在场景里，矩阵才会被更新
@@ -365,12 +414,17 @@ const frameObject = (
     controls.update();
   }
 
-  // 阴影相机跟着模型走，接触阴影才够实
+  // 阴影相机跟着模型走（保持主光位置/阴影贴图正确）
   fitShadowCamera(box);
 
-  // 地面阴影平面贴着脚底，避免浮空
+  // 接触阴影贴在脚底，尺寸按角色**实际宽度**给（不是固定圆），
+  // 否则瘦角色脚下会拖出一大团、胖角色又盖不住。
   if (groundShadow) {
-    groundShadow.position.y = box.min.y + 0.001;
+    groundShadow.position.y = box.min.y + 0.002;
+    const shadowW = Math.max(fittedSize.x, 0.4) * 1.35;
+    const shadowD = Math.max(fittedSize.z, 0.3) * 1.7;
+    // 平面旋转 -90° 后：局部 x → 世界 x，局部 y → 世界 z
+    groundShadow.scale.set(shadowW, shadowD, 1);
   }
 };
 
@@ -426,6 +480,15 @@ const dispose = () => {
     if (scene) particleField.removeFromScene(scene);
     particleField.dispose();
     particleField = null;
+  }
+
+  // 接触阴影的渐变贴图是我们自己生成的，必须显式释放（不进 three 的缓存）
+  if (groundShadow) {
+    const mat = groundShadow.material as THREE.MeshBasicMaterial;
+    mat.map?.dispose();
+    mat.dispose();
+    groundShadow.geometry.dispose();
+    groundShadow = null;
   }
 
   if (renderer) {

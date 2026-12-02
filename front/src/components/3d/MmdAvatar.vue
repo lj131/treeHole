@@ -12,6 +12,7 @@
       :background="background"
       :enable-controls="enableControls"
       :framing="framing"
+      :light-scale="MMD_LIGHT_SCALE"
       @scene-ready="onSceneReady"
       @frame="onFrame"
     />
@@ -45,6 +46,7 @@ import * as THREE from 'three'
 import ThreeScene from './ThreeScene.vue'
 import { MMDLoader } from '@/vendor/mmd/MMDLoader.js'
 import { toModelUrl, type Framing } from '@/utils/avatar3d'
+import { mmdMaterialProfile } from '@/utils/mmdMaterial'
 import type { AvatarCueKind } from '@/utils/avatarCue'
 import type { MmdAssets } from '@/types/api'
 import {
@@ -77,6 +79,16 @@ import {
 import { lipSyncEngine } from './LipSyncEngine'
 
 type AvatarExpression = MmdExpression
+
+/**
+ * MMD 的光照倍率。
+ *
+ * MMD 材质是 `MeshStandardMaterial`（物理光照，BRDF 里除以 π），
+ * 同样的 intensity 比 VRM 的 MToon 暗一档多。实测要让脸/衣服亮度
+ * 追平原来 Lambert 的水平，需要约 2.7–3 倍（2026-12-02）。
+ * VRM 那边保持默认 1，千万别共用这个值 —— 会直接过曝成一片白。
+ */
+const MMD_LIGHT_SCALE = 3.0
 
 interface Props {
   modelUrl: string
@@ -345,9 +357,16 @@ function disposeModel(): void {
 }
 
 /**
- * three 0.185 已不再兼容 vendor 里的 MMDToonMaterial（实测几何正常但整块不渲染）。
- * MMDLoader 继续负责解析 .pmd/.pmx 的骨骼、morph 与贴图路径，
- * 只把材质换成新版 three 的 MeshLambertMaterial（保留颜色 / 贴图 / 光照）。
+ * 把 vendor 的 MMDToonMaterial 换成新版 three 能渲染的 PBR 材质。
+ *
+ * 为什么不是 MeshLambertMaterial：
+ * Lambert 只有纯漫反射 —— 没有高光、没有粗糙度、不吃 IBL，光从哪来都一个亮度。
+ * 实测效果就是"整件衣服像贴了张纸"，头发一坨死黑，脸惨白（2026-12-02）。
+ *
+ * 换成 MeshStandardMaterial 后：
+ * - `scene.environment`（摄影棚环境贴图）参与 IBL → 布料有体积、金属饰件有反射；
+ * - `roughness` 让不同材质有不同高光宽度（皮肤细腻、布料哑光）；
+ * - `metalness` 保持 0：MMD 没有金属度概念，金色靠贴图 + 环境反射表现。
  */
 function upgradeMmdMaterials(root: THREE.Object3D): void {
   root.traverse((obj) => {
@@ -356,12 +375,14 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
     const upgraded = source.map((material) => {
       if (material.type !== 'MMDToonMaterial') return material
       const src = material as THREE.MeshToonMaterial
-      // MMDToonMaterial 的旧着色器在 three 0.185 下不再产出可见像素，
-      // MMD 的横置 toon 渐变也和新版 MeshToonMaterial 采样约定不同。
-      // 用 MeshLambertMaterial 保留颜色 / 贴图 / 光照，卡通感由模型贴图承担。
-      const next = new THREE.MeshLambertMaterial({
+      const profile = mmdMaterialProfile(src.name, (src as unknown as { shininess?: number }).shininess)
+      const next = new THREE.MeshStandardMaterial({
         color: src.color?.clone() ?? new THREE.Color(0xffffff),
-        emissive: src.emissive?.clone() ?? new THREE.Color(0x000000),
+        // MMD 的 ambient 是 (0.6,0.6,0.6) 这种**纯灰**，在 toon shader 里是
+        // 乘贴图用的；直接当 emissive 会均匀加一层灰 —— 实测就是脸上那层
+        // 洗不掉的灰斑（2026-12-02）。亮度交给直射光 + IBL，这里只留一丝
+        // 环境底光，防止背光面死黑。
+        emissive: new THREE.Color(0x0d0d0d),
         map: src.map ?? null,
         transparent: src.transparent,
         opacity: src.opacity,
@@ -370,6 +391,11 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
         side: THREE.DoubleSide,
         depthWrite: src.depthWrite,
         alphaTest: src.alphaTest,
+        // 按材质名分质感：眼睛要亮、头发有丝光、布料哑光、金属反光。
+        // 统一一个粗糙度会让眼睛变成死板贴纸、金属跟布一样不反光。
+        roughness: profile.roughness,
+        metalness: profile.metalness,
+        envMapIntensity: profile.envMapIntensity,
       })
       // MMD 的半透明裙摆/头发依赖材质排序，保留原来的 polygonOffset 与渲染顺序
       next.polygonOffset = src.polygonOffset
@@ -382,6 +408,7 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
     obj.material = Array.isArray(obj.material) ? upgraded : (upgraded[0] ?? obj.material)
   })
 }
+
 
 function onSceneReady(readyScene: THREE.Scene): void {
   scene = readyScene
@@ -476,8 +503,11 @@ async function loadModel(url: string): Promise<void> {
     root.traverse((obj) => {
       obj.frustumCulled = false
       if (obj instanceof THREE.Mesh) {
+        // 只往地面投影，**不接收阴影**。
+        // 动漫模型的法线是平滑的、面数也低，自阴影（尤其脸和脖子）会变成
+        // 一块块灰斑，看着像黑眼圈 —— 真人不需要这种脏阴影（2026-12-02 实测）。
         obj.castShadow = true
-        obj.receiveShadow = true
+        obj.receiveShadow = false
       }
     })
 

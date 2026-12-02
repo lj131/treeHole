@@ -1,0 +1,118 @@
+/**
+ * MMD 材质 → PBR 参数映射（纯函数）。
+ *
+ * 为什么需要按材质分类：
+ * 同一个模型里，「眼睛」「头发」「布料」「金属饰件」的质感天差地别，
+ * 但它们都只有一张 diffuse 贴图、都没有 roughness/metalness 信息。
+ * 如果统一给一个粗糙度（比如 0.7），结果是：
+ * - 眼睛变成两块死板的贴纸（没有高光点，看着"没神"）；
+ * - 头发是均匀的哑光块（没有丝状反光）；
+ * - 金属饰件（金色纹样）完全不反光，跟布一样。
+ *
+ * MMD 的材质名是作者手写的日文/中文，命名有很强的规律性，可以据此分类。
+ * 分错也不会崩 —— 只是那件材质质感差一点，所以规则要保守：
+ * 匹配不上就走默认值。
+ */
+
+/** MMD 的 `shininess` 是 Blinn-Phong 指数，普遍写得很小（很多模型全是 5） */
+export interface MmdMaterialProfile {
+  roughness: number
+  metalness: number
+  envMapIntensity: number
+}
+
+/** 归一化材质名：去空格、转小写，日文汉字/假名原样保留 */
+export function normalizeMaterialName(name: string | null | undefined): string {
+  return (name || '').trim().toLowerCase().replace(/\s+/g, '')
+}
+
+interface Rule {
+  /** 命中任一关键词即归入该类 */
+  keywords: readonly string[]
+  profile: MmdMaterialProfile
+}
+
+/**
+ * 规则按**优先级从高到低**排列，先命中先用。
+ *
+ * 顺序很重要：「金」既是金属又可能是发饰名，所以金属排在头发前面；
+ * 「目」在日文里就是眼睛，但「目玉」也常指眼球，一并归到眼睛。
+ */
+const RULES: readonly Rule[] = [
+  {
+    // 眼睛：低粗糙度 + 强环境反射才有"高光点"，这是"有神"的关键
+    keywords: ['目', '眼', '瞳', 'eye', 'iris', 'pupil'],
+    profile: { roughness: 0.16, metalness: 0, envMapIntensity: 2.4 },
+  },
+  {
+    // 金属饰件：金色纹样、发饰、扣具
+    keywords: ['金属', '金具', '金', '銀', '银', 'metal', 'gold', 'silver', 'brass'],
+    profile: { roughness: 0.26, metalness: 0.8, envMapIntensity: 2.2 },
+  },
+  {
+    // 头发：需要丝状高光，但不能像塑料一样整片反光
+    keywords: ['髪', '髮', '发', 'hair'],
+    profile: { roughness: 0.38, metalness: 0, envMapIntensity: 1.6 },
+  },
+  {
+    // 皮肤：细腻的柔和高光
+    keywords: ['肌', 'skin', '顔', '顔面', '面', 'face', 'body', '体', '首'],
+    profile: { roughness: 0.58, metalness: 0, envMapIntensity: 1.05 },
+  },
+  {
+    // 布料：哑光，几乎没有镜面反射。
+    // 繁体/日文/简体三种写法都要覆盖 —— 实测神里绫华.zip 的材质名就是
+    // 「帶」「帶內」（繁体），只写日文「帯」会漏掉，那块就退回默认粗糙度。
+    keywords: [
+      '服', '衣', '帯', '帶', '带', '裤', '褲', '裙', '袖', '襪', '靴',
+      'cloth', 'dress',
+    ],
+    profile: { roughness: 0.82, metalness: 0, envMapIntensity: 0.8 },
+  },
+]
+
+const DEFAULT_PROFILE: MmdMaterialProfile = {
+  roughness: 0.68,
+  metalness: 0,
+  envMapIntensity: 1.0,
+}
+
+/** 默认粗糙度由 shininess 反推时的上下界 */
+const ROUGHNESS_MIN = 0.42
+const ROUGHNESS_MAX = 0.86
+
+/**
+ * 由 MMD 的 `shininess` 推默认粗糙度。
+ *
+ * Blinn-Phong 指数越大 → 高光越锐 → PBR 粗糙度越低。
+ * 用 sqrt 是因为两者的响应曲线不是线性的：shininess 从 5 到 50 变化很大，
+ * 50 到 200 变化很小，开方后能把这段落映射得均匀些。
+ */
+export function roughnessFromShininess(shininess: number | null | undefined): number {
+  if (typeof shininess !== 'number' || !Number.isFinite(shininess) || shininess <= 0) {
+    return DEFAULT_PROFILE.roughness
+  }
+  const raw = 1 - Math.sqrt(Math.min(shininess, 200) / 200)
+  return Math.min(ROUGHNESS_MAX, Math.max(ROUGHNESS_MIN, raw))
+}
+
+/**
+ * 按材质名给出 PBR 参数。
+ *
+ * 命中规则就用规则里的值；没命中则由 `shininess` 推一个保守的默认值。
+ * 注意规则里的值**不**再和 shininess 混合 —— 分类的语义比单个数值更可靠。
+ */
+export function mmdMaterialProfile(
+  name: string | null | undefined,
+  shininess?: number | null,
+): MmdMaterialProfile {
+  const key = normalizeMaterialName(name)
+  if (key) {
+    for (const rule of RULES) {
+      if (rule.keywords.some((word) => key.includes(word))) {
+        return { ...rule.profile }
+      }
+    }
+  }
+  return { ...DEFAULT_PROFILE, roughness: roughnessFromShininess(shininess) }
+}

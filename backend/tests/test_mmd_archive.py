@@ -27,6 +27,37 @@ def test_decode_zip_name_keeps_ascii():
     assert mmd_archive.decode_zip_name("model.pmx", 0) == "model.pmx"
 
 
+@pytest.mark.parametrize("name", ["tex/发.png", "tex/肌.png", "服.png", "面.png"])
+def test_decode_zip_name_gbk_beats_shift_jis_halfwidth(name):
+    """GBK 中文名不能被 Shift-JIS 抢走。
+
+    回归 2026-12-02：`decode_zip_name` 原本"先试 Shift-JIS，成功即返回"，
+    而 Shift-JIS 的 0xA1–0xDF 是单字节半角片假名区，几乎所有 GBK 双字节
+    都能被它"成功"解码成 `ｷ｢` 这类半角片假名 —— GBK 分支永远走不到。
+    实测后果：神里绫华.zip 的 `tex/发.png`、`tex/肌.png` 落盘成
+    `tex/ｷ｢.png`、`tex/ｼ｡.png`，PMX 内部引用对不上 → 头发和皮肤贴图 404。
+    """
+    raw = name.encode("gbk")
+    legacy = raw.decode("cp437")
+    # 前提：只要 Shift-JIS 能"成功"误解码，结果一定不是原名。
+    # 「服」「面」这类字节在 Shift-JIS 里直接非法（抛异常），不会走误解码路径。
+    try:
+        mis = raw.decode("shift_jis")
+    except UnicodeDecodeError:
+        mis = None
+    if mis is not None:
+        assert mis != name
+    assert mmd_archive.decode_zip_name(legacy, 0) == name
+
+
+def test_decode_zip_name_still_prefers_real_shift_jis():
+    """修 GBK 优先不能把真正的日文名带歪。"""
+    for name in ("モデル.pmx", "髪.png", "テクスチャ/肌.bmp"):
+        raw = name.encode("shift_jis")
+        legacy = raw.decode("cp437")
+        assert mmd_archive.decode_zip_name(legacy, 0) == name
+
+
 def test_extract_nested_bundle_keeps_relative_paths(tmp_path):
     archive = _zip(tmp_path / "bundle.zip", {
         "MyModel/model.pmx": b"PMX" * 16,
