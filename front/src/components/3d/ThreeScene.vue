@@ -53,6 +53,14 @@ interface Props {
    * 所以只有 MMD 传 >1 的值，VRM 保持默认。
    */
   lightScale?: number;
+  /**
+   * 镜头呼吸：极缓慢的视点漂移，让静态画面"活着"。
+   *
+   * 幅度按相机距离的比例给（`CAMERA_BREATH_AMPLITUDE`），所以远近场景观感一致。
+   * 实现上只在 `controls.update()` **之后**叠加一帧偏移 —— OrbitControls 每帧
+   * 会用自己的球坐标重算 `camera.position`，所以偏移不会累积，也不会和拖拽打架。
+   */
+  enableCameraBreath?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -69,7 +77,17 @@ const props = withDefaults(defineProps<Props>(), {
   // 0.4 几乎看不见、人物像浮空；0.7 才看得出"踩在卡片上"。
   groundShadowOpacity: 0.7,
   lightScale: 1,
+  enableCameraBreath: true,
 });
+
+/**
+ * 镜头呼吸的幅度：相机到目标距离的比例。
+ *
+ * 0.004 实测太明显（帧间像素差 11%，能看出画面在飘），
+ * 0.0012 大约是 3.8 距离下漂移 4.5mm / 屏幕上 3px —— 这个量级是
+ * "察觉不到在动，但静止截图之间会有细微差别"，正是要的效果。
+ */
+const CAMERA_BREATH_AMPLITUDE = 0.0012;
 
 /**
  * 透明画布下必须关掉后处理：
@@ -104,6 +122,11 @@ let groundShadow: THREE.Mesh | null = null;
 let envTextureRef: THREE.Texture | null = null;
 /** 程序化夜色背景贴图（非透明模式） */
 let backgroundTexture: THREE.Texture | null = null;
+/**
+ * 相机基准位置：`frameObject()` 算好的构图位置。
+ * 镜头呼吸每帧都从这个基准加偏移，否则没有 OrbitControls 时会累积漂移。
+ */
+let cameraBasePosition: THREE.Vector3 | null = null;
 
 const containerStyle = computed(() => ({
   width: `${props.width}px`,
@@ -406,6 +429,8 @@ const frameObject = (
   camera.far = Math.max(50, distance * 20);
   camera.updateProjectionMatrix();
   camera.lookAt(0, lookY, 0);
+  // 记下构图基准：镜头呼吸每帧从这里加偏移（不累积）
+  cameraBasePosition = camera.position.clone();
 
   if (controls) {
     controls.target.set(0, lookY, 0);
@@ -429,14 +454,33 @@ const frameObject = (
 };
 
 const startRenderLoop = () => {
+  // 呼吸用独立的累加时间：clock.getDelta() 每次都会重置，拿不到总时长
+  let breathTime = 0;
+
   const render = () => {
     if (!scene || !camera || !renderer || !clock) return;
 
     const delta = clock.getDelta();
     emit('frame', delta);
 
+    // controls.update() 必须在前：它会用自己的球坐标重算 camera.position，
+    // 我们随后叠加的偏移只影响这一帧，不会累积成漂移。
     if (controls) controls.update();
     if (particleField) particleField.update(delta);
+
+    if (props.enableCameraBreath && camera) {
+      breathTime += delta;
+      // 没有 OrbitControls 时没人帮我们重置相机位置，必须从基准重新算，
+      // 否则每帧的偏移会累积成"镜头一直往右上飘"。
+      if (!controls && cameraBasePosition) camera.position.copy(cameraBasePosition);
+      const target = controls?.target ?? new THREE.Vector3(0, 1, 0);
+      const dist = camera.position.distanceTo(target);
+      const amp = dist * CAMERA_BREATH_AMPLITUDE;
+      // 两个不同周期的正弦叠加，避免看出"机械循环"；
+      // 只改位置不改朝向 —— 观感是"人轻微呼吸时镜头跟着晃"，不是摄像机在转头。
+      camera.position.x += Math.sin(breathTime * 0.37) * amp;
+      camera.position.y += Math.sin(breathTime * 0.29 + 1.3) * amp * 0.75;
+    }
 
     if (composer) {
       composer.render(delta);

@@ -56,13 +56,17 @@ import {
   clamp01,
   EXPRESSION_MORPHS,
   IDLE_WEIGHT_WITH_MOTION,
+  isSwayChain,
   MOTION_FADE_SECONDS,
   MOUTH_VISEME_MORPHS,
   NEUTRAL_MMD_POSE,
   nextBlinkDelay,
   normalizeMorphName,
+  parseMmdBoneChain,
   pickMmdIdlePose,
   smoothTowards,
+  swayAngle,
+  swayOptionsForChain,
   switchMmdMotion,
   visemeFromIntensity,
   visemeWeights,
@@ -88,7 +92,7 @@ type AvatarExpression = MmdExpression
  * 追平原来 Lambert 的水平，需要约 2.7–3 倍（2026-12-02）。
  * VRM 那边保持默认 1，千万别共用这个值 —— 会直接过曝成一片白。
  */
-const MMD_LIGHT_SCALE = 3.0
+const MMD_LIGHT_SCALE = 2.7
 
 interface Props {
   modelUrl: string
@@ -221,14 +225,39 @@ const CUE_SPECS: Record<AvatarCueKind, {
   nod: { yaw: 0, pitch: 0.13, gazeX: 0, gazeY: 0 },
 }
 
+/**
+ * 头发 / 裙摆 / 丝带的骨骼链，按链名分组、按深度排序。
+ *
+ * MMDLoader 不解析物理，这些骨骼默认完全静止 —— 头发像块板子。
+ * 这里把 `xxx_N_M` 形式的链收集起来，每帧做程序化摆动（见 applySecondaryMotion）。
+ */
+const swayChains = new Map<string, THREE.Bone[]>()
+
 function indexBones(root: THREE.Object3D): void {
   bones.clear()
   lastBoneOffset.clear()
+  swayChains.clear()
   root.traverse((obj) => {
     if (!(obj instanceof THREE.Bone)) return
     const key = normalizeMorphName(obj.name)
     if (key) bones.set(key, obj)
+
+    const ref = parseMmdBoneChain(obj.name)
+    if (!ref || !isSwayChain(ref.chain)) return
+    const list = swayChains.get(ref.chain) ?? []
+    list.push(obj)
+    swayChains.set(ref.chain, list)
   })
+  // 按深度排序：swayAngle 用数组下标当深度，顺序错了波的传播方向就反了。
+  // 骨骼名里的节号在解析时已经拿到，这里用名字里的节号排。
+  for (const [chain, list] of swayChains) {
+    list.sort((a, b) => {
+      const da = parseMmdBoneChain(a.name)?.depth ?? 0
+      const db = parseMmdBoneChain(b.name)?.depth ?? 0
+      return da - db
+    })
+    swayChains.set(chain, list)
+  }
 }
 
 function revertBoneOffsets(): void {
@@ -376,7 +405,7 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
       if (material.type !== 'MMDToonMaterial') return material
       const src = material as THREE.MeshToonMaterial
       const profile = mmdMaterialProfile(src.name, (src as unknown as { shininess?: number }).shininess)
-      const next = new THREE.MeshStandardMaterial({
+      const next = new THREE.MeshPhysicalMaterial({
         color: src.color?.clone() ?? new THREE.Color(0xffffff),
         // MMD 的 ambient 是 (0.6,0.6,0.6) 这种**纯灰**，在 toon shader 里是
         // 乘贴图用的；直接当 emissive 会均匀加一层灰 —— 实测就是脸上那层
@@ -391,11 +420,20 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
         side: THREE.DoubleSide,
         depthWrite: src.depthWrite,
         alphaTest: src.alphaTest,
-        // 按材质名分质感：眼睛要亮、头发有丝光、布料哑光、金属反光。
+        // 按材质名分质感：眼睛要亮、头发有丝光、布料有绒感、金属反光。
         // 统一一个粗糙度会让眼睛变成死板贴纸、金属跟布一样不反光。
         roughness: profile.roughness,
         metalness: profile.metalness,
         envMapIntensity: profile.envMapIntensity,
+        // 以下是 MeshPhysicalMaterial 独有的物理层，默认全关（0），
+        // 只有对应材质类别才打开。
+        sheen: profile.sheen ?? 0,
+        sheenColor: new THREE.Color(profile.sheenColor ?? 0xffffff),
+        sheenRoughness: profile.sheenRoughness ?? 1,
+        clearcoat: profile.clearcoat ?? 0,
+        clearcoatRoughness: profile.clearcoatRoughness ?? 0,
+        anisotropy: profile.anisotropy ?? 0,
+        anisotropyRotation: profile.anisotropyRotation ?? 0,
       })
       // MMD 的半透明裙摆/头发依赖材质排序，保留原来的 polygonOffset 与渲染顺序
       next.polygonOffset = src.polygonOffset
@@ -749,6 +787,40 @@ function applyAnimations(delta: number): void {
     const eyePitch = gazeY * 0.08 + cueGazeY
     applyBone(getBone(['左目', 'lefteye']), eyePitch, eyeYaw, 0)
     applyBone(getBone(['右目', 'righteye']), eyePitch, eyeYaw, 0)
+  }
+
+  // 头发/裙摆/丝带：程序化摆动。
+  // 有 VMD 时降到 0.35 —— 动作本身可能已经在动这些骨骼，叠太多会抖；
+  // 无 VMD 时满权重，否则头发像块板子。
+  applySecondaryMotion(activeAction ? 0.35 : 1)
+}
+
+/**
+ * 头发 / 裙摆 / 丝带的次级运动。
+ *
+ * MMDLoader 不解析物理，这些骨骼默认静止。这里给每条链按"波"的方式
+ * 加一点摆动（根部几乎不动、末梢最大、相位沿链延迟），人物立刻从
+ * "站桩的模型"变成"有惯性的活人"。
+ */
+function applySecondaryMotion(weight: number): void {
+  if (weight <= 0.001 || swayChains.size === 0) return
+
+  for (const [chain, list] of swayChains) {
+    const options = swayOptionsForChain(chain)
+    const total = list.length
+    for (let depth = 0; depth < total; depth++) {
+      const angle = swayAngle(depth, total, clockElapsed, options) * weight
+      if (Math.abs(angle) < 1e-4) continue
+      const bone = list[depth]
+      if (!bone) continue
+      // 主摆绕 X（前后），再给 35% 的 Z（左右）让摆动有立体感 ——
+      // 只绕一个轴会像钟摆，两个轴叠加才像被气流带着晃。
+      const x = angle
+      const z = angle * 0.35
+      bone.rotation.x += x
+      bone.rotation.z += z
+      lastBoneOffset.set(bone, { x, y: 0, z })
+    }
   }
 }
 

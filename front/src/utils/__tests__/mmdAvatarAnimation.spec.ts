@@ -4,11 +4,15 @@ import {
   blendMmdExpressions,
   blinkEnvelope,
   clamp01,
+  isSwayChain,
   MOTION_FADE_SECONDS,
   NEUTRAL_MMD_POSE,
   nextBlinkDelay,
+  parseMmdBoneChain,
   pickMmdIdlePose,
   smoothTowards,
+  swayAngle,
+  swayOptionsForChain,
   switchMmdMotion,
   visemeFromIntensity,
   visemeWeights,
@@ -154,5 +158,80 @@ describe('VMD 动作切换', () => {
     const faded = switchMmdMotion(action, null, 0.4)
     expect(faded).toBe(action)
     expect(action.calls).toEqual(['fadeOut:0.4'])
+  })
+})
+
+describe('parseMmdBoneChain', () => {
+  it('解析 MMD 物理骨骼链名', () => {
+    expect(parseMmdBoneChain('髮_0_1')).toEqual({ chain: '髮', depth: 0 })
+    expect(parseMmdBoneChain('髮_9_1')).toEqual({ chain: '髮', depth: 9 })
+    expect(parseMmdBoneChain('左帶1_3_1')).toEqual({ chain: '左帶1', depth: 3 })
+  })
+
+  it('普通骨骼名返回 null', () => {
+    expect(parseMmdBoneChain('センター')).toBeNull()
+    expect(parseMmdBoneChain('腕.L')).toBeNull()
+    expect(parseMmdBoneChain('')).toBeNull()
+    expect(parseMmdBoneChain(null)).toBeNull()
+  })
+})
+
+describe('isSwayChain', () => {
+  it('头发/裙摆/丝带链参与摆动', () => {
+    for (const chain of ['髮', '左髮', '右髮', '左帶1', '左髮帶1', 'hair', 'skirt']) {
+      expect(isSwayChain(chain)).toBe(true)
+    }
+  })
+
+  it('其他链不参与（避免误伤手指等支撑骨）', () => {
+    for (const chain of ['センター', '腕', '足', '指先']) {
+      expect(isSwayChain(chain)).toBe(false)
+    }
+  })
+})
+
+describe('swayAngle', () => {
+  const opts = { amplitude: 0.03, phaseStep: 0.4, speed: 1, phase: 0 }
+
+  it('根部几乎不动，末梢摆幅最大', () => {
+    // 取多个时刻，比较根节点和末梢的绝对摆角峰值
+    let rootPeak = 0
+    let tipPeak = 0
+    for (let t = 0; t < 12; t += 0.05) {
+      rootPeak = Math.max(rootPeak, Math.abs(swayAngle(0, 10, t, opts)))
+      tipPeak = Math.max(tipPeak, Math.abs(swayAngle(9, 10, t, opts)))
+    }
+    expect(rootPeak).toBeLessThan(0.001)
+    expect(tipPeak).toBeGreaterThan(0.02)
+  })
+
+  it('摆角不超过设定幅度', () => {
+    for (let t = 0; t < 20; t += 0.1) {
+      expect(Math.abs(swayAngle(9, 10, t, opts))).toBeLessThanOrEqual(0.03 + 1e-9)
+    }
+  })
+
+  it('相邻两节不同相位（是波，不是硬棍）', () => {
+    const t = 1.7
+    const a = swayAngle(3, 10, t, opts)
+    const b = swayAngle(4, 10, t, opts)
+    // 相位差 0.4 弧度，两节的角度不应完全相同
+    expect(Math.abs(a - b)).toBeGreaterThan(1e-4)
+  })
+
+  it('单节点链不炸（total=1 时只有根）', () => {
+    expect(Number.isFinite(swayAngle(0, 1, 1, opts))).toBe(true)
+  })
+})
+
+describe('swayOptionsForChain', () => {
+  it('头发和裙摆参数不同（避免整齐划一）', () => {
+    const hair = swayOptionsForChain('髮')
+    const skirt = swayOptionsForChain('左帶1')
+    expect(hair.amplitude).not.toBeCloseTo(skirt.amplitude, 5)
+  })
+
+  it('同一条链每次调用结果稳定', () => {
+    expect(swayOptionsForChain('左髮')).toEqual(swayOptionsForChain('左髮'))
   })
 })

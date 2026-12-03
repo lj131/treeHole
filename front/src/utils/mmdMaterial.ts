@@ -19,6 +19,27 @@ export interface MmdMaterialProfile {
   roughness: number
   metalness: number
   envMapIntensity: number
+  /**
+   * 布料绒感（`MeshPhysicalMaterial.sheen`）。丝绸/棉布在掠射角会有一层
+   * 浅浅的绒毛反光，这是"布料"和"塑料"最大的观感差别。
+   */
+  sheen?: number
+  /** 绒光颜色，默认偏白的暖调 */
+  sheenColor?: number
+  sheenRoughness?: number
+  /**
+   * 清漆层（`clearcoat`）。皮肤有一层薄薄的油脂、眼睛有一层泪膜，
+   * 都会在表面形成独立于底材的锐利高光。
+   */
+  clearcoat?: number
+  clearcoatRoughness?: number
+  /**
+   * 各向异性（`anisotropy`）。头发的反光是**沿发丝方向拉长**的，
+   * 各向同性高光只会得到一个圆点，看起来像塑料。
+   */
+  anisotropy?: number
+  /** 各向异性方向（弧度）；0 = 沿 U 方向 */
+  anisotropyRotation?: number
 }
 
 /** 归一化材质名：去空格、转小写，日文汉字/假名原样保留 */
@@ -40,34 +61,78 @@ interface Rule {
  */
 const RULES: readonly Rule[] = [
   {
-    // 眼睛：低粗糙度 + 强环境反射才有"高光点"，这是"有神"的关键
+    // 眼睛：泪膜是一层清漆，高光必须锐、必须亮 —— 这是"有神"的关键。
+    // 只有低 roughness 不够：清漆层能让高光叠在瞳孔颜色之上，而不是把
+    // 整个眼白一起提亮。
     keywords: ['目', '眼', '瞳', 'eye', 'iris', 'pupil'],
-    profile: { roughness: 0.16, metalness: 0, envMapIntensity: 2.4 },
+    profile: {
+      roughness: 0.14,
+      metalness: 0,
+      envMapIntensity: 2.4,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+    },
   },
   {
-    // 金属饰件：金色纹样、发饰、扣具
+    // 金属饰件：金色纹样、发饰、扣具。
+    // metalness 不要给满（0.9）—— 环境贴图是高动态范围的，全金属 + 强反射
+    // 会让金饰直接过曝成白块。0.7 左右既有金属感又保得住颜色。
     keywords: ['金属', '金具', '金', '銀', '银', 'metal', 'gold', 'silver', 'brass'],
-    profile: { roughness: 0.26, metalness: 0.8, envMapIntensity: 2.2 },
+    profile: { roughness: 0.3, metalness: 0.7, envMapIntensity: 1.6 },
   },
   {
-    // 头发：需要丝状高光，但不能像塑料一样整片反光
+    // 头发：各向异性让高光沿发丝拉长，形成"丝光"而不是塑料圆点。
+    //
+    // 两个实测教训（2026-12-02）：
+    // 1. **anisotropy 给到 0.85 会糊成一片白斑**（像戴了白色头盔）——
+    //    MMD 头发的 UV 走向不统一，方向一对不上高光就被拉成大片。0.3 够用。
+    // 2. 头顶那条白带**不是** anisotropy/sheen 造成的，是 `tex/发.png` 里
+    //    画好的发丝高光，被直射光放大后过曝。提高 roughness 让它柔和，
+    //    别去动贴图。
     keywords: ['髪', '髮', '发', 'hair'],
-    profile: { roughness: 0.38, metalness: 0, envMapIntensity: 1.6 },
+    profile: {
+      roughness: 0.52,
+      metalness: 0,
+      envMapIntensity: 1.5,
+      anisotropy: 0.3,
+      anisotropyRotation: Math.PI / 2,
+      sheen: 0.12,
+      sheenColor: 0xfff4e8,
+      sheenRoughness: 0.75,
+    },
   },
   {
-    // 皮肤：细腻的柔和高光
+    // 皮肤：柔和高光 + 极淡的油脂清漆。清漆太强会变成"油光满面"，
+    // 0.1 左右刚好让脸颊有一点通透的反光。
     keywords: ['肌', 'skin', '顔', '顔面', '面', 'face', 'body', '体', '首'],
-    profile: { roughness: 0.58, metalness: 0, envMapIntensity: 1.05 },
+    profile: {
+      roughness: 0.58,
+      metalness: 0,
+      envMapIntensity: 1.05,
+      clearcoat: 0.1,
+      clearcoatRoughness: 0.42,
+    },
   },
   {
-    // 布料：哑光，几乎没有镜面反射。
+    // 布料：哑光 + 绒感。
     // 繁体/日文/简体三种写法都要覆盖 —— 实测神里绫华.zip 的材质名就是
     // 「帶」「帶內」（繁体），只写日文「帯」会漏掉，那块就退回默认粗糙度。
+    //
+    // `sheen` 是布料和塑料的分水岭：纯哑光（只有高 roughness）看着像纸板，
+    // 加一层绒毛反光才有"织物"的质感。sheenRoughness 要高一点，
+    // 否则会变成缎面的强反光。
     keywords: [
       '服', '衣', '帯', '帶', '带', '裤', '褲', '裙', '袖', '襪', '靴',
       'cloth', 'dress',
     ],
-    profile: { roughness: 0.82, metalness: 0, envMapIntensity: 0.8 },
+    profile: {
+      roughness: 0.84,
+      metalness: 0,
+      envMapIntensity: 0.85,
+      sheen: 0.34,
+      sheenColor: 0xf2eefc,
+      sheenRoughness: 0.72,
+    },
   },
 ]
 
