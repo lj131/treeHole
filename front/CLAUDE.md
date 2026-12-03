@@ -163,6 +163,17 @@ dist-electron/                 # 构建后的 Electron 代码
 - `cleanTextForSpeech()` 剥掉已识别动作词，TTS 不再念「抬了下眼」。
 降级成静态头像时 `playCue()` 是 safe no-op，别让 3D 不可用影响聊天。
 
+**3D 渲染预算（`utils/renderBudget.ts`，纯函数 + 单测）**：物理材质 + 2048 阴影
+在弱设备上很吃填充率，卡顿比画质损失更伤体验。
+- `computeRenderBudget()`：桌面 2 / 移动端 1.5 / 4 核以下或 4G 内存以下 1.5。
+- `stepAdaptiveQuality()`：连续 **2.5 秒**低于 38fps 才降一档（0.25），
+  降档后清零耐心计时（不会一路降到底），最低 1.0。
+- **只降不升** —— 反复升降会让画面闪烁，比一直低一档更难受。
+- 单帧耗时 > 0.5s 视为异常（切后台/断点）直接忽略，避免误降。
+- 接入点在 `ThreeScene`：初始化设 pixelRatio，render loop 每帧喂 delta，
+  降档时 `setPixelRatio` + `setSize`（composer 一起）。**别在 `updateSize()` 里
+  重设 pixelRatio** —— 它应该保持自适应后的值。
+
 **MMD 完整兼容（2026-12-01）**：`CharacterPortrait3D` 按 `model3d.format` 在
 `VRMAvatar`（VRM/glTF）与 `MmdAvatar`（`.pmx`/`.pmd`）之间切换，对上层暴露同一组方法
 （`playCue` / `updateMouthMorph` / `updateGazePosition` 等），Chat 与 VoiceCallModal 不用改。
