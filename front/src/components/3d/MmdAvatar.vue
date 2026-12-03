@@ -63,16 +63,12 @@ import {
   EXPRESSION_MORPHS,
   expressionAccents,
   IDLE_WEIGHT_WITH_MOTION,
-  isSwayChain,
   MOTION_FADE_SECONDS,
   NEUTRAL_MMD_POSE,
   nextBlinkDelay,
   normalizeMorphName,
-  parseMmdBoneChain,
   pickMmdIdlePose,
   smoothTowards,
-  swayAngle,
-  swayOptionsForChain,
   switchMmdMotion,
   BLINK_LEFT_MORPHS,
   BLINK_MORPHS,
@@ -96,6 +92,14 @@ import {
   type LipVisemeWeights,
   type MmdLipViseme,
 } from '@/utils/mmdLipSync'
+import {
+  calibrateSwayChains,
+  isSwayChain,
+  parseMmdBoneChainFull,
+  swayRotation,
+  type MmdChainSample,
+  type MmdSwayCalibration,
+} from '@/utils/mmdSway'
 import { lipSyncEngine } from './LipSyncEngine'
 
 type AvatarExpression = MmdExpression
@@ -267,32 +271,61 @@ const CUE_SPECS: Record<AvatarCueKind, {
  * MMDLoader 不解析物理，这些骨骼默认完全静止 —— 头发像块板子。
  * 这里把 `xxx_N_M` 形式的链收集起来，每帧做程序化摆动（见 applySecondaryMotion）。
  */
-const swayChains = new Map<string, THREE.Bone[]>()
+interface SwayChainEntry {
+  bones: THREE.Bone[]
+  /** 骨骼名里的真实节号，波的位置用它，不用数组下标 */
+  depths: number[]
+  calibration: MmdSwayCalibration
+}
+const swayChains = new Map<string, SwayChainEntry>()
 
 function indexBones(root: THREE.Object3D): void {
   bones.clear()
   lastBoneOffset.clear()
   swayChains.clear()
+
+  // 同一链名的不同变体是**不同的物理链**（神里绫华裙摆有 12 条 `裙_N_0..11`）。
+  // 旧代码只按链名分组，把 108 根骨骼当 1 条链，taper/相位全错。
+  const byKey = new Map<string, { bones: THREE.Bone[]; sample: MmdChainSample }>()
+  const world = new THREE.Vector3()
   root.traverse((obj) => {
     if (!(obj instanceof THREE.Bone)) return
     const key = normalizeMorphName(obj.name)
     if (key) bones.set(key, obj)
 
-    const ref = parseMmdBoneChain(obj.name)
+    const ref = parseMmdBoneChainFull(obj.name)
     if (!ref || !isSwayChain(ref.chain)) return
-    const list = swayChains.get(ref.chain) ?? []
-    list.push(obj)
-    swayChains.set(ref.chain, list)
-  })
-  // 按深度排序：swayAngle 用数组下标当深度，顺序错了波的传播方向就反了。
-  // 骨骼名里的节号在解析时已经拿到，这里用名字里的节号排。
-  for (const [chain, list] of swayChains) {
-    list.sort((a, b) => {
-      const da = parseMmdBoneChain(a.name)?.depth ?? 0
-      const db = parseMmdBoneChain(b.name)?.depth ?? 0
-      return da - db
+    const chainKey = `${ref.chain}|${ref.variant}`
+    let entry = byKey.get(chainKey)
+    if (!entry) {
+      entry = {
+        bones: [],
+        sample: { family: ref.chain, variant: ref.variant, bones: [] },
+      }
+      byKey.set(chainKey, entry)
+    }
+    obj.getWorldPosition(world)
+    entry.bones.push(obj)
+    entry.sample.bones.push({
+      name: obj.name,
+      depth: ref.depth,
+      position: { x: world.x, y: world.y, z: world.z },
     })
-    swayChains.set(chain, list)
+  })
+
+  const calibrations = calibrateSwayChains([...byKey.values()].map((e) => e.sample))
+  for (const [key, entry] of byKey) {
+    const calibration = calibrations.get(key)
+    if (!calibration) continue
+    // 骨骼与采样必须按同一个节号排序，否则校准的波会套到错的骨骼上。
+    const order = entry.sample.bones
+      .map((b, i) => ({ depth: b.depth, index: i }))
+      .sort((a, b) => a.depth - b.depth)
+    swayChains.set(key, {
+      bones: order.map((o) => entry.bones[o.index]!).filter((b): b is THREE.Bone => !!b),
+      depths: order.map((o) => o.depth),
+      calibration,
+    })
   }
 }
 
@@ -905,25 +938,21 @@ function applyAnimations(delta: number): void {
 /**
  * 头发 / 裙摆 / 丝带的次级运动。
  *
- * MMDLoader 不解析物理，这些骨骼默认静止。这里给每条链按"波"的方式
- * 加一点摆动（根部几乎不动、末梢最大、相位沿链延迟），人物立刻从
- * "站桩的模型"变成"有惯性的活人"。
+ * MMDLoader 不解析物理，这些骨骼默认静止。每条**物理链**（链名+变体号）
+ * 在加载时按真实几何校准：链长定摆幅/速度、节号定波的位置、并行链错开
+ * 相位、根梢方向定摆轴。根部几乎不动、末梢最大，人物从"站桩的模型"
+ * 变成"有惯性的活人"。
  */
 function applySecondaryMotion(weight: number): void {
   if (weight <= 0.001 || swayChains.size === 0) return
 
-  for (const [chain, list] of swayChains) {
-    const options = swayOptionsForChain(chain)
-    const total = list.length
-    for (let depth = 0; depth < total; depth++) {
-      const angle = swayAngle(depth, total, clockElapsed, options) * weight
-      if (Math.abs(angle) < 1e-4) continue
-      const bone = list[depth]
-      if (!bone) continue
-      // 主摆绕 X（前后），再给 35% 的 Z（左右）让摆动有立体感 ——
-      // 只绕一个轴会像钟摆，两个轴叠加才像被气流带着晃。
-      const x = angle
-      const z = angle * 0.35
+  for (const entry of swayChains.values()) {
+    const { bones, depths, calibration } = entry
+    for (let i = 0; i < bones.length; i++) {
+      const bone = bones[i]!
+      // 摆动轴由链的根→梢方向定：竖直链前后摆，横向链上下摆，避免绕自身轴拧。
+      const { x, z } = swayRotation(calibration, depths[i] ?? 0, clockElapsed, weight)
+      if (Math.abs(x) < 1e-4 && Math.abs(z) < 1e-4) continue
       bone.rotation.x += x
       bone.rotation.z += z
       lastBoneOffset.set(bone, { x, y: 0, z })

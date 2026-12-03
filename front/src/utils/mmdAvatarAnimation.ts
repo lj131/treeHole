@@ -6,6 +6,8 @@
  * 抽出来的目的一是单测能钉住表现细节，二是避免 three 的帧循环里堆满难测的三角函数。
  */
 
+import { parseMmdBoneChainFull } from './mmdSway'
+
 export type MmdExpression =
   | 'neutral'
   | 'happy'
@@ -326,114 +328,23 @@ export function switchMmdMotion(
 
 // ============================================================
 // 头发 / 裙摆 / 丝带的程序化摆动
+//
+// 实现已迁到 utils/mmdSway.ts（模型级几何自适应）。这里保留旧导出，
+// 避免现有调用方 / 单测一次性全改；新代码请直接用 mmdSway。
 // ============================================================
 
-/**
- * MMD 的物理骨骼链命名规律：`鏈名_節號_變體`。
- *
- * 实测神里绫华模型：`髮_0_1` → `髮_9_1`（中央头发 10 节）、
- * `左髮_0_1` / `右髮_0_1`（左右各 6 节）、`左帶1_0_1`（裙摆）、
- * `左髮帶1_0_1`（丝带）。MMDLoader **不解析物理**，所以这些骨骼
- * 默认完全静止 —— 头发像块板子，这是"假"的最大来源之一。
- */
-const CHAIN_PATTERN = /^(.+?)_(\d+)_(\d+)$/
+export { isSwayChain, swayAngle, swayOptionsForChain } from './mmdSway'
+export type { SwayOptions } from './mmdSway'
 
 export interface MmdBoneChainRef {
-  /** 链名，如 `髮` / `左髮` / `左帶1` */
   chain: string
-  /** 在链里的深度，0 = 最靠近根部 */
   depth: number
 }
 
-/** 解析 `xxx_N_M` 形式的物理骨骼名；不符合就返回 null（普通骨骼不参与摆动）。 */
+/** @deprecated 用 mmdSway.parseMmdBoneChainFull() 拿变体号 */
 export function parseMmdBoneChain(name: string | null | undefined): MmdBoneChainRef | null {
-  const match = CHAIN_PATTERN.exec((name || '').trim())
-  if (!match) return null
-  const depth = Number(match[2])
-  if (!Number.isFinite(depth) || depth < 0) return null
-  return { chain: match[1]!, depth }
-}
-
-/**
- * 只有这些链才做摆动。
- *
- * 不能"凡 `xxx_N_M` 都摆"——不同作者的物理链命名五花八门，误伤到
- * 手指/衣摆的支撑骨会让人物抖起来。这里只认确定是"垂挂物"的链名。
- */
-const SWAY_CHAIN_KEYWORDS = [
-  '髮', '髪', '发', 'hair',
-  '帶', '帯', '带',
-  '裾', 'skirt', '裙',
-  '袖', 'sleeve',
-  'リボン', 'ribbon',
-  '尻尾', 'tail',
-  'マフラー', 'scarf',
-]
-
-/** 这条链是否该做程序化摆动 */
-export function isSwayChain(chain: string): boolean {
-  const key = (chain || '').toLowerCase()
-  if (!key) return false
-  return SWAY_CHAIN_KEYWORDS.some((word) => key.includes(word))
-}
-
-export interface SwayOptions {
-  /** 链末梢的最大摆角（弧度） */
-  amplitude: number
-  /** 相位差：每深一节延迟多少弧度（形成"波"从根部传到末梢） */
-  phaseStep: number
-  /** 摆动角速度 */
-  speed: number
-  /** 这条链的相位偏移，让不同链错开，不会整齐划一地一起摆 */
-  phase: number
-}
-
-/**
- * 链上第 `depth` 节在 `time` 时刻的摆角。
- *
- * 两个设计点：
- * 1. **根部几乎不动、末梢摆得最大**（`pow(t, 1.5)`）—— 头发是从头皮长出来的，
- *    根节点跟着头走，越靠发梢惯性越大。全链同角度会像一根硬棍在转。
- * 2. **相位沿链延迟**（`-depth * phaseStep`）—— 这是"波"的传播，少了它就
- *    变成整条链同时摆动，像被风吹的塑料条。
- */
-export function swayAngle(
-  depth: number,
-  total: number,
-  time: number,
-  options: SwayOptions,
-): number {
-  const nodes = Math.max(1, total)
-  const t = Math.min(1, Math.max(0, depth / Math.max(1, nodes - 1)))
-  const taper = Math.pow(t, 1.5)
-  const phase = options.phase - depth * options.phaseStep
-  return Math.sin(time * options.speed + phase) * options.amplitude * taper
-}
-
-/** 每条链的摆动参数：幅度、速度、相位都错开，避免整齐划一 */
-export function swayOptionsForChain(chain: string): SwayOptions {
-  const key = (chain || '').toLowerCase()
-  // 用链名做一个稳定的散列，让不同链天然错开相位/速度
-  let hash = 0
-  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) % 997
-  const jitter = (hash % 100) / 100 // 0..1
-
-  if (key.includes('髮') || key.includes('髪') || key.includes('hair')) {
-    // 头发：慢一点、幅度大一点，像呼吸时的自然晃动
-    return {
-      amplitude: 0.026 + jitter * 0.01,
-      phaseStep: 0.42,
-      speed: 0.9 + jitter * 0.25,
-      phase: jitter * Math.PI * 2,
-    }
-  }
-  // 裙摆/丝带：比头发快一点、幅度小一点
-  return {
-    amplitude: 0.018 + jitter * 0.008,
-    phaseStep: 0.36,
-    speed: 1.05 + jitter * 0.3,
-    phase: jitter * Math.PI * 2,
-  }
+  const full = parseMmdBoneChainFull(name)
+  return full ? { chain: full.chain, depth: full.depth } : null
 }
 
 /**
