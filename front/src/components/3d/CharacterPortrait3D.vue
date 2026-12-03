@@ -91,7 +91,8 @@ import {
 } from '@/utils/avatar3d'
 import type { Model3DConfig } from '@/types/api'
 import type { AvatarCueKind } from '@/utils/avatarCue'
-import { subscribeTtsLipSync } from '@/services/webrtcService'
+import { subscribeTtsLipSync, subscribeTtsLipSyncFrame } from '@/services/webrtcService'
+import type { LipSyncFrame } from '@/services/webrtcService'
 import {
   getCharacterAvatarUrl,
   getCharacterGradient,
@@ -162,6 +163,8 @@ const emit = defineEmits<{
 /** 两个 Avatar 组件对外暴露同一组方法；只声明真正用到的部分。 */
 interface AvatarHandle {
   updateMouthMorph: (intensity: number) => void
+  /** 只有 MMD 分支消费；VRM 走纯响度，不需要频谱。 */
+  updateLipFrame?: (frame: LipSyncFrame) => void
   playCue?: (kind: AvatarCueKind) => void
   updateGazePosition?: (x: number, y: number) => void
   clearGazeMouse?: () => void
@@ -290,13 +293,20 @@ function onModelLoaded() {
 }
 
 let unsubLipSync: (() => void) | null = null
+let unsubLipFrame: (() => void) | null = null
 
 function bindLipSync(enabled: boolean) {
   unsubLipSync?.()
   unsubLipSync = null
+  unsubLipFrame?.()
+  unsubLipFrame = null
   if (!enabled) return
   unsubLipSync = subscribeTtsLipSync((intensity) => {
     avatarRef.value?.updateMouthMorph(intensity)
+  })
+  // 数值回调先到（关闭频谱时也能张嘴），帧回调后到并覆盖亮度。
+  unsubLipFrame = subscribeTtsLipSyncFrame((frame) => {
+    avatarRef.value?.updateLipFrame?.(frame)
   })
 }
 
@@ -315,6 +325,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unsubLipSync?.()
   unsubLipSync = null
+  unsubLipFrame?.()
+  unsubLipFrame = null
 })
 
 defineExpose({

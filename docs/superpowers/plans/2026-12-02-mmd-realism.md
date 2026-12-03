@@ -241,3 +241,58 @@ sad → 困る 0.9 + 口角下げ 0.36。
 ### 验收
 
 前端 `type-check` / `lint:ci` / `vitest` **306** / `build` 全绿。
+
+---
+
+## 十、第五轮：MMD 五元音口型适配（2026-12-03）
+
+### 问题：响度不等于元音
+
+旧链路把 RMS 响度直接映射成三档 `ee / oh / aa` —— 越响嘴张得越大。
+中文 TTS 说完整句话时，嘴只是跟着音量开合，像鱼。而且别名表是**猜的**：
+把 `う` 塞进 `oh`、`え` 塞进 `ee`，等于两个元音共用一个嘴型。
+
+从用户真实 `神里绫华.pmx` 里读出的 morph 是：
+`あ / い / う / え / お / ん / 口 / 口横広げ / 口横狭め / まばたき / ウィンク / ウィンク右 / 笑い / 口角上げ / 口角下げ`。
+五个假名元音齐全 —— 模型有能力，是代码没用上。
+
+### 做法
+
+1. **`utils/mmdLipSync.ts`（新，纯函数）**
+   - `brightnessFromSpectrum()`：按 Hz（不是 bin 下标）划低/中/高三带，
+     能量平方求亮度。44100 / 48000、fftSize 128 / 512 都能用；静音返回 null。
+   - `visemeFromFrame()`：亮（F2 高）→ `い/え`，暗（F2 低）→ `う/お`，
+     中等亮度 + 高能量 → `あ`。`brightness === null` 时**退回旧三档**，
+     语音通话旧链路不会突然变样。
+   - `frameVisemeWeights()` + `advanceLipVisemeWeights()`：协同发音邻居权重，
+     张嘴 halfLife 0.035s / 闭嘴 0.085s（非对称，与帧率无关）。
+   - `resolveMouthAliases()`：按模型**实际 morph 列表**选别名，每组只取第一个
+     命中的（假名优先），避免 `あ` 和 `a` 同时写导致嘴张两倍。
+   - `lipWidthAccents()`：`口横広げ` / `口横狭め` 作为独立辅助层，权重 0.3×。
+   - `ん` **刻意不自动识别**：它和轻声的 `う/お` 频谱几乎一样，误判会让
+     句子里不停闭嘴，比少一个鼻音更出戏。
+
+2. **音频链路（VRM 行为不变）**
+   - `LipSyncEngine` 加可选第三参 `frameCallback`；旧数值回调原样保留，
+     没订阅者时不做频谱计算。
+   - `webrtcService` 加 `subscribeTtsLipSyncFrame()`，与数值订阅并存；
+     `playTtsAudio` / `playTtsBlob` 共用这一条路径，所以两条链路都拿到亮度。
+   - `MmdAvatar` 暴露 `updateLipFrame()`，`updateMouthMorph()` 保留为兼容入口。
+   - `CharacterPortrait3D` 两个订阅都挂上，VRM 分支没有 `updateLipFrame` 就跳过。
+
+### 验收
+
+- `mmdLipSync.spec.ts` 24 条（含从 PMX 读出的真实 morph 列表断言）；
+  `LipSyncEngine.test.ts` 扩到 6 条；前端全量 **343** 条绿；
+  `type-check` / `lint:ci` / `build` 全绿；后端 pytest 全绿。
+- headless 真浏览器（**不弹窗**）逐个灌帧，`getAnimationState().viseme`
+  六个用例 `aa / ii / uu / ee / oh / neutral` 全部正确；
+  脸部裁切截图肉眼确认：`aa` 张口、`ii` 窄嘴、`uu` 圆唇、`ee` 横拉 —— 四种不同嘴型
+  → `D:/mmmy/3d-verify/lip-{aa,ii,uu,ee}-face.png`。
+- 顺带修掉 `mmdAvatarAnimation.ts` 里注释与函数声明粘成一行的格式缺陷。
+
+### 已知的非本轮问题
+
+本地带后端跑 E2E 时 `read-aloud.spec.ts` 的「嘴型有响应」失败：
+灌帧回调计数为 0、播放状态回调也为空。用 `git stash push -u` 在**原始代码**
+上复现同样失败，确认与本轮改动无关；按 CI 条件（无后端）跑 3 passed / 9 skipped 全绿。

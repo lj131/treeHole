@@ -236,8 +236,24 @@ dist-electron/                 # 构建后的 Electron 代码
   只在无 VMD 时把双臂压成 A-pose；有 VMD 时手臂完全交给动作，别叠加基准角。
 - **表情层**：`utils/mmdAvatarAnimation.ts` 是纯计算层，`MmdAvatar.vue` 每帧先
   `clearManagedMorphs()` 再写；基础（mood/好感度）→ cue → 点击反应三层平滑混合，
-  后两层抑制前层而不是替换。眨眼分左右眼（4% 差异 + 18% 连眨），嘴型分 aa/oh/ee 三档，
-  缺 morph 时回落 aa。日文别名补了 `喜び` / `困る` / `なごみ` 这类真实模型常见名。
+  后两层抑制前层而不是替换。眨眼分左右眼（4% 差异 + 18% 连眨）。
+  日文别名补了 `喜び` / `困る` / `なごみ` 这类真实模型常见名。
+- **嘴型（2026-12-03 起，替代旧的 aa/oh/ee 三档）**：纯计算在 `utils/mmdLipSync.ts`。
+  `brightnessFromSpectrum()` 按 Hz 划频带算亮度 → `visemeFromFrame()` 分五元音
+  （亮→い/え、暗→う/お、中亮+高能量→あ）；`brightness === null` 时退回旧三档，
+  语音通话只给数值时不至于变样。张嘴 halfLife 0.035s / 闭嘴 0.085s（非对称）。
+  **别名必须按模型实际 morph 列表选**：`resolveMouthAliases()` 每组只取第一个命中的
+  （假名优先），神里绫华实测 `あ/い/う/え/お` 齐全；旧表把 `う` 当 `oh`、`え` 当 `ee`
+  是错的。`口横広げ`/`口横狭め` 走 `lipWidthAccents()` 独立辅助层。缺某元音时回落 `あ`，
+  只有 `口` 的极简模型也能开合。
+- **两条音频链路都要带帧**：`LipSyncEngine.startElementAnalysis(audio, cb, frameCb)`
+  的第三参、`webrtcService.subscribeTtsLipSyncFrame()`；`playTtsAudio` 与 `playTtsBlob`
+  共用后者。**旧数值回调不能删**（VRM 与旧调用方都依赖），没帧订阅者时别做频谱计算。
+  `MmdAvatar.updateLipFrame()` 是 MMD 专用入口，`updateMouthMorph()` 保留兼容；
+  `CharacterPortrait3D` 两个都订阅，VRM 分支没有 `updateLipFrame` 就跳过。
+- **所有嘴型 morph 都要进 `MANAGED_MORPH_KEYS`**（`ALL_MOUTH_MORPH_NAMES`），否则 VMD
+  会抢通道留下半张嘴。验证左右/真假名归属用 PMX 里的 morph 名 + headless 灌帧读
+  `getAnimationState().viseme`，别只看截图猜。
 - MMD 加载失败时 `CharacterPortrait3D.onLoadError()` 会切回 VRMAvatar + 内置 demo，不会白屏。
 - 角色页配置弹窗**优先让用户传 zip**（`uploadMmdArchive`，字段名 `archive`）：zip 里保持
   PMX 与贴图的相对目录，后端自动识别模型/贴图/动作并优选 idle 动作；手动选择

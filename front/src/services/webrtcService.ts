@@ -5,6 +5,8 @@
  * - AI 回复 + TTS：WebSocket 文本 → 后端 DeepSeek + Edge TTS → base64 WAV 回传
  * - 打断检测：AudioContext 分析本地麦克风音量
  */
+import { brightnessFromSpectrum, type LipSyncFrame } from '../utils/mmdLipSync'
+
 export class VoiceService {
   private localStream: MediaStream | null = null
   private websocket: WebSocket | null = null
@@ -326,6 +328,8 @@ let _currentCtxOwned = false
 let _onPlayStateChange: ((playing: boolean) => void) | null = null
 const _ttsPlayStateListeners = new Set<(playing: boolean) => void>()
 const _ttsLipSyncListeners = new Set<(intensity: number) => void>()
+/** MMD 用的频谱帧订阅；数值订阅保持不变，VRM 链路不受影响。 */
+const _ttsLipFrameListeners = new Set<(frame: LipSyncFrame) => void>()
 let _lipSyncRaf: number | null = null
 
 export function setOnTtsPlayStateChange(cb: ((playing: boolean) => void) | null): void {
@@ -354,6 +358,19 @@ export function subscribeTtsLipSync(cb: (intensity: number) => void): () => void
   }
 }
 
+/**
+ * 订阅带频谱亮度的嘴型帧；返回取消订阅函数。
+ * 亮度用来区分前后元音（い/え 亮、う/お 暗），只有 MMD 分支消费。
+ */
+export function subscribeTtsLipSyncFrame(cb: (frame: LipSyncFrame) => void): () => void {
+  _ttsLipFrameListeners.add(cb)
+  return () => {
+    _ttsLipFrameListeners.delete(cb)
+  }
+}
+
+export type { LipSyncFrame } from '../utils/mmdLipSync'
+
 /** @deprecated 使用 subscribeTtsLipSync；保留兼容单订阅写法 */
 export function setOnTtsLipSync(cb: ((intensity: number) => void) | null): void {
   _ttsLipSyncListeners.clear()
@@ -366,6 +383,16 @@ function emitTtsLipSync(intensity: number): void {
       cb(intensity)
     } catch (e) {
       console.debug('[Voice] lip-sync listener 忽略:', e)
+    }
+  }
+}
+
+function emitTtsLipSyncFrame(frame: LipSyncFrame): void {
+  for (const cb of _ttsLipFrameListeners) {
+    try {
+      cb(frame)
+    } catch (e) {
+      console.debug('[Voice] lip-sync frame listener 忽略:', e)
     }
   }
 }
@@ -389,11 +416,12 @@ function stopLipSyncLoop(resetMouth = true): void {
   if (resetMouth && _ttsLipSyncListeners.size > 0) {
     emitTtsLipSync(0)
   }
+  if (resetMouth && _ttsLipFrameListeners.size > 0) {
+    emitTtsLipSyncFrame({ intensity: 0, brightness: null })
+  }
 }
 
-function mouthIntensityFromAnalyser(
-  analyser: AnalyserNode,
-): number {
+function lipFrameFromAnalyser(analyser: AnalyserNode): LipSyncFrame {
   // 在函数内创建 dataArray 避免类型不匹配问题
   const dataArray = new Uint8Array(analyser.frequencyBinCount)
   analyser.getByteFrequencyData(dataArray)
@@ -405,20 +433,27 @@ function mouthIntensityFromAnalyser(
   const volume = Math.sqrt(sum / dataArray.length)
   const silenceThreshold = 8
   const maxVolume = 90
-  if (volume < silenceThreshold) return 0
-  return Math.min((volume - silenceThreshold) / (maxVolume - silenceThreshold), 1)
+  const intensity = volume < silenceThreshold
+    ? 0
+    : Math.min((volume - silenceThreshold) / (maxVolume - silenceThreshold), 1)
+  return {
+    intensity,
+    brightness: brightnessFromSpectrum(dataArray, analyser.context?.sampleRate ?? 44100),
+  }
 }
 
 function startLipSyncLoop(analyser: AnalyserNode, source: AudioBufferSourceNode): void {
   stopLipSyncLoop(false)
-  if (_ttsLipSyncListeners.size === 0) return
+  if (_ttsLipSyncListeners.size === 0 && _ttsLipFrameListeners.size === 0) return
 
   const tick = () => {
     if (_currentSource !== source) {
       stopLipSyncLoop(true)
       return
     }
-    emitTtsLipSync(mouthIntensityFromAnalyser(analyser))
+    const frame = lipFrameFromAnalyser(analyser)
+    if (_ttsLipSyncListeners.size > 0) emitTtsLipSync(frame.intensity)
+    if (_ttsLipFrameListeners.size > 0) emitTtsLipSyncFrame(frame)
     _lipSyncRaf = requestAnimationFrame(tick)
   }
   tick()

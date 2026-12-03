@@ -5,6 +5,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import { LipSyncEngine } from './LipSyncEngine';
+import type { LipSyncFrame } from '../../utils/mmdLipSync';
 
 /**
  * mock 的 AnalyserNode / SourceNode —— 只声明引擎实际会调用的成员。
@@ -16,7 +17,7 @@ interface MockAnalyser {
   fftSize: number;
   smoothingTimeConstant: number;
   frequencyBinCount: number;
-  getByteFrequencyData: Mock<() => void>;
+  getByteFrequencyData: Mock<(data: Uint8Array) => void>;
   connect: Mock<() => void>;
   disconnect: Mock<() => void>;
 }
@@ -51,7 +52,7 @@ describe('LipSyncEngine', () => {
         fftSize: 256,
         smoothingTimeConstant: 0.3,
         frequencyBinCount: 128,
-        getByteFrequencyData: vi.fn<() => void>(),
+        getByteFrequencyData: vi.fn<(data: Uint8Array) => void>(),
         connect: vi.fn<() => void>(),
         disconnect: vi.fn<() => void>(),
       })),
@@ -104,6 +105,46 @@ describe('LipSyncEngine', () => {
       engine.startElementAnalysis(audioEl, mockCallback);
 
       expect(mockAudioContextInstance.createMediaElementSource).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('MMD 频谱帧回调', () => {
+    it('数值回调不变，同时额外拿到亮度帧', () => {
+      const audioEl = document.createElement('audio');
+      const numeric = vi.fn<(intensity: number) => void>();
+      const onFrame = vi.fn<(frame: LipSyncFrame) => void>();
+
+      engine.startElementAnalysis(audioEl, numeric, onFrame);
+      const analyser = mockAudioContextInstance.createAnalyser.mock.results[0]!.value as MockAnalyser;
+      analyser.getByteFrequencyData.mockImplementation((data: Uint8Array) => {
+        // bin 0..3 是低频（约 0–680Hz）→ 亮度应当很低
+        for (let i = 0; i < data.length; i++) data[i] = i < 4 ? 200 : 0;
+      });
+      // 重新开一次，让 analyze() 立刻跑一帧（mock 环境无 RAF 循环）
+      engine.stop(false);
+      engine.startElementAnalysis(audioEl, numeric, onFrame);
+
+      expect(onFrame).toHaveBeenCalled();
+      const frame = onFrame.mock.calls.at(-1)![0];
+      expect(frame.intensity).toBeGreaterThan(0);
+      expect(frame.brightness).not.toBeNull();
+      expect(frame.brightness!).toBeLessThan(0.2);
+      expect(numeric).toHaveBeenCalled();
+    });
+
+    it('停止时把帧也归零', () => {
+      const audioEl = document.createElement('audio');
+      const onFrame = vi.fn<(frame: LipSyncFrame) => void>();
+      engine.startElementAnalysis(audioEl, undefined, onFrame);
+      engine.stop(true);
+      expect(onFrame).toHaveBeenCalledWith({ intensity: 0, brightness: null });
+    });
+
+    it('没有帧订阅者时不额外创建频谱计算（VRM 链路保持原样）', () => {
+      const audioEl = document.createElement('audio');
+      const numeric = vi.fn<(intensity: number) => void>();
+      engine.startElementAnalysis(audioEl, numeric);
+      expect(numeric).toHaveBeenCalledWith(0);
     });
   });
 

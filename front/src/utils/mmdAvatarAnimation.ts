@@ -171,7 +171,8 @@ export function expressionAccents(weights: ExpressionWeights): MmdExpressionAcce
   return out
 }
 
-/** 响度 → 近似 viseme。没有音素信息，三档足够让嘴型不再是单一开合。 */export function visemeFromIntensity(intensity: number): MmdViseme {
+/** 响度 → 近似 viseme。没有音素信息，三档足够让嘴型不再是单一开合。 */
+export function visemeFromIntensity(intensity: number): MmdViseme {
   const i = clamp01(intensity)
   if (i < 0.03) return 'neutral'
   if (i >= 0.65) return 'aa'

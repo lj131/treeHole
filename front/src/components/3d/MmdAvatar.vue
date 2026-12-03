@@ -65,7 +65,6 @@ import {
   IDLE_WEIGHT_WITH_MOTION,
   isSwayChain,
   MOTION_FADE_SECONDS,
-  MOUTH_VISEME_MORPHS,
   NEUTRAL_MMD_POSE,
   nextBlinkDelay,
   normalizeMorphName,
@@ -75,8 +74,6 @@ import {
   swayAngle,
   swayOptionsForChain,
   switchMmdMotion,
-  visemeFromIntensity,
-  visemeWeights,
   BLINK_LEFT_MORPHS,
   BLINK_MORPHS,
   BLINK_RIGHT_MORPHS,
@@ -84,9 +81,21 @@ import {
   type ExpressionWeights,
   type MmdExpression,
   type MmdIdlePose,
-  type MmdViseme,
-  type MouthWeights,
 } from '@/utils/mmdAvatarAnimation'
+import {
+  ALL_MOUTH_MORPH_NAMES,
+  advanceLipVisemeWeights,
+  frameVisemeWeights,
+  LIP_VISEME_KEYS,
+  lipWidthAccents,
+  resolveMouthAliases,
+  visemeFromFrame,
+  zeroLipVisemeWeights,
+  type LipSyncFrame,
+  type LipVisemeKey,
+  type LipVisemeWeights,
+  type MmdLipViseme,
+} from '@/utils/mmdLipSync'
 import { lipSyncEngine } from './LipSyncEngine'
 
 type AvatarExpression = MmdExpression
@@ -195,9 +204,12 @@ const bones = new Map<string, THREE.Bone>()
 /** 上一帧叠加到骨骼上的旋转；下一帧 mixer 更新前必须撤销，否则不参与动画的骨骼会一直漂移。 */
 const lastBoneOffset = new Map<THREE.Bone, { x: number; y: number; z: number }>()
 
-let mouthIntensity = 0
-let viseme: MmdViseme = 'neutral'
-const visemeWeightState: MouthWeights = { aa: 0, oh: 0, ee: 0 }
+/** 当前音频帧；brightness=null 表示旧链路只给了响度（语音通话兼容）。 */
+let lipFrame: LipSyncFrame = { intensity: 0, brightness: null }
+let viseme: MmdLipViseme = 'neutral'
+let visemeWeightState: LipVisemeWeights = zeroLipVisemeWeights()
+/** 按当前模型真实 morph 列表解析的别名，加载模型时重建。 */
+let mouthAliases: Record<LipVisemeKey, readonly string[]> = resolveMouthAliases([])
 let blinkProgress = -1
 let nextBlinkAt = 2.5
 
@@ -319,7 +331,7 @@ const MANAGED_MORPH_KEYS = new Set<string>(
     ...BLINK_MORPHS,
     ...BLINK_LEFT_MORPHS,
     ...BLINK_RIGHT_MORPHS,
-    ...Object.values(MOUTH_VISEME_MORPHS).flat(),
+    ...ALL_MOUTH_MORPH_NAMES,
   ].map(normalizeMorphName),
 )
 
@@ -632,6 +644,9 @@ async function loadModel(url: string): Promise<void> {
     currentRoot = root
     currentModelUrl = url
     indexMorphs(root)
+    // 别名必须在 morph 索引之后重建：不同模型的元音命名差异很大，
+    // 神里绫华是假名，改造模型可能是 a/i/u/e/o，绝不能写死一套。
+    mouthAliases = resolveMouthAliases(morphs.keys())
     indexBones(root)
     spinAngle = 0
     applySceneRotation()
@@ -644,11 +659,9 @@ async function loadModel(url: string): Promise<void> {
     clockElapsed = 0
     blinkProgress = -1
     nextBlinkAt = 1.2 + Math.random() * 2
-    mouthIntensity = 0
+    lipFrame = { intensity: 0, brightness: null }
     viseme = 'neutral'
-    visemeWeightState.aa = 0
-    visemeWeightState.oh = 0
-    visemeWeightState.ee = 0
+    visemeWeightState = zeroLipVisemeWeights()
     Object.assign(idlePoseTarget, NEUTRAL_MMD_POSE)
     Object.assign(idlePoseCurrent, NEUTRAL_MMD_POSE)
     idleTimer = 2.5 + Math.random() * 3
@@ -730,21 +743,23 @@ function applyBlink(value: number): void {
   if (right) addMorph(BLINK_RIGHT_MORPHS, clamp01(value * 0.98))
 }
 
-/** 三档嘴型：缺 oh/ee morph 的模型回落到 aa，嘴不会「只张不闭」。 */
+/**
+ * 五元音嘴型：亮度定前后元音、能量定开口度，缺某个元音时回落到「あ」。
+ * 这样只有 `口` 的极简模型仍然能开合，不会闭着嘴说完整句话。
+ */
 function applyViseme(delta: number): void {
-  viseme = visemeFromIntensity(mouthIntensity)
-  const target = visemeWeights(mouthIntensity, viseme)
-  for (const key of ['aa', 'oh', 'ee'] as const) {
-    visemeWeightState[key] = smoothTowards(visemeWeightState[key], target[key], delta, 0.05)
+  viseme = visemeFromFrame(lipFrame)
+  const target = frameVisemeWeights(viseme, lipFrame.intensity)
+  visemeWeightState = advanceLipVisemeWeights(visemeWeightState, target, delta)
+
+  for (const key of LIP_VISEME_KEYS) {
+    const names = mouthAliases[key].length ? mouthAliases[key] : mouthAliases.aa
+    if (names.length) addMorph(names, visemeWeightState[key])
   }
-  const hasAa = hasMorph(MOUTH_VISEME_MORPHS.aa)
-  const hasOh = hasMorph(MOUTH_VISEME_MORPHS.oh)
-  const hasEe = hasMorph(MOUTH_VISEME_MORPHS.ee)
-  if (hasAa) addMorph(MOUTH_VISEME_MORPHS.aa, visemeWeightState.aa)
-  if (hasOh) addMorph(MOUTH_VISEME_MORPHS.oh, visemeWeightState.oh)
-  else if (hasAa) addMorph(MOUTH_VISEME_MORPHS.aa, visemeWeightState.oh * 0.6)
-  if (hasEe) addMorph(MOUTH_VISEME_MORPHS.ee, visemeWeightState.ee)
-  else if (hasAa) addMorph(MOUTH_VISEME_MORPHS.aa, visemeWeightState.ee * 0.4)
+  // 口角宽度：い/え 拉开、う/お 收窄。权重小于主元音，不会歪嘴。
+  for (const accent of lipWidthAccents(morphs.keys(), viseme, lipFrame.intensity)) {
+    addMorph(accent.morphs, accent.weight)
+  }
 }
 
 /** 每帧在 mixer 之后叠加：VMD 动画不会盖掉表情 / 嘴型 / cue。 */
@@ -928,8 +943,17 @@ function onFrame(delta: number): void {
   }
 }
 
+/** 兼容旧调用方：只有响度，没有频谱 → 走三档回落。 */
 const updateMouthMorph = (intensity: number): void => {
-  mouthIntensity = Math.max(0, Math.min(1, intensity))
+  lipFrame = { intensity: clamp01(intensity), brightness: null }
+}
+
+/** MMD 专用：带频谱亮度，能区分 あ / い / う / え / お。 */
+const updateLipFrame = (frame: LipSyncFrame): void => {
+  lipFrame = {
+    intensity: clamp01(frame.intensity),
+    brightness: frame.brightness === null ? null : clamp01(frame.brightness),
+  }
 }
 
 watch(
@@ -981,9 +1005,11 @@ watch(
   () => props.lipSyncAudio,
   (audio) => {
     if (audio) {
-      lipSyncEngine.startElementAnalysis(audio, (intensity: number) => {
-        updateMouthMorph(intensity)
-      })
+      lipSyncEngine.startElementAnalysis(
+        audio,
+        (intensity: number) => updateMouthMorph(intensity),
+        (nextFrame: LipSyncFrame) => updateLipFrame(nextFrame),
+      )
     } else {
       lipSyncEngine.stop()
       updateMouthMorph(0)
@@ -1004,6 +1030,7 @@ defineExpose({
   vrm: () => null,
   updateMouthMorph,
   updateMorph: updateMouthMorph,
+  updateLipFrame,
   setExpression: (expression: AvatarExpression, weight = props.expressionWeight) => {
     activeExpression = expression
     activeExpressionWeight = Math.max(0, Math.min(1, weight))

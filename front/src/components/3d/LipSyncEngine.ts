@@ -4,7 +4,12 @@
  *
  * 注意：同一 HTMLAudioElement 只能 createMediaElementSource 一次，
  * 因此对已接通过的元素做缓存复用。
+ *
+ * 数值回调 (intensity) 保持不变（VRM / 旧调用方都依赖它）；
+ * MMD 额外订阅 frame 回调，拿到频谱亮度来区分 あ / い / う / え / お。
  */
+import { brightnessFromSpectrum, type LipSyncFrame } from '../../utils/mmdLipSync';
+
 export class LipSyncEngine {
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -14,6 +19,7 @@ export class LipSyncEngine {
   private wiredElements = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>();
 
   private onMorphUpdate?: (intensity: number) => void;
+  private onFrameUpdate?: (frame: LipSyncFrame) => void;
 
   private initAudioContext() {
     if (!this.audioContext) {
@@ -33,10 +39,15 @@ export class LipSyncEngine {
   /**
    * 开始分析音频流（实时麦克风）
    */
-  startStreamAnalysis(stream: MediaStream, callback?: (intensity: number) => void) {
+  startStreamAnalysis(
+    stream: MediaStream,
+    callback?: (intensity: number) => void,
+    frameCallback?: (frame: LipSyncFrame) => void,
+  ) {
     this.stop(false);
     this.initAudioContext();
     this.onMorphUpdate = callback;
+    this.onFrameUpdate = frameCallback;
 
     try {
       void this.audioContext!.resume();
@@ -53,11 +64,13 @@ export class LipSyncEngine {
    */
   startElementAnalysis(
     audioElement: HTMLAudioElement,
-    callback?: (intensity: number) => void
+    callback?: (intensity: number) => void,
+    frameCallback?: (frame: LipSyncFrame) => void,
   ) {
     this.stop(false);
     this.initAudioContext();
     this.onMorphUpdate = callback;
+    this.onFrameUpdate = frameCallback;
 
     try {
       const ctx = this.audioContext!;
@@ -102,6 +115,14 @@ export class LipSyncEngine {
 
       if (this.onMorphUpdate) {
         this.onMorphUpdate(intensity);
+      }
+      if (this.onFrameUpdate) {
+        // 没有订阅者时不做频谱计算（VRM 链路仍是纯 RMS）
+        const sampleRate = this.analyser!.context?.sampleRate ?? 44100;
+        this.onFrameUpdate({
+          intensity,
+          brightness: brightnessFromSpectrum(dataArray, sampleRate),
+        });
       }
 
       this.animationFrameId = requestAnimationFrame(analyze);
@@ -151,6 +172,9 @@ export class LipSyncEngine {
     if (resetMouth && this.onMorphUpdate) {
       this.onMorphUpdate(0);
     }
+    if (resetMouth && this.onFrameUpdate) {
+      this.onFrameUpdate({ intensity: 0, brightness: null });
+    }
   }
 
   dispose() {
@@ -163,6 +187,7 @@ export class LipSyncEngine {
 
     this.analyser = null;
     this.onMorphUpdate = undefined;
+    this.onFrameUpdate = undefined;
     this.wiredElements = new WeakMap();
   }
 }
