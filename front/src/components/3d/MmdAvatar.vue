@@ -13,6 +13,7 @@
       :enable-controls="enableControls"
       :framing="framing"
       :light-scale="MMD_LIGHT_SCALE"
+      :enable-shadow-map="false"
       @scene-ready="onSceneReady"
       @frame="onFrame"
     />
@@ -615,10 +616,14 @@ async function loadModel(url: string): Promise<void> {
     root.traverse((obj) => {
       obj.frustumCulled = false
       if (obj instanceof THREE.Mesh) {
-        // 只往地面投影，**不接收阴影**。
-        // 动漫模型的法线是平滑的、面数也低，自阴影（尤其脸和脖子）会变成
-        // 一块块灰斑，看着像黑眼圈 —— 真人不需要这种脏阴影（2026-12-02 实测）。
-        obj.castShadow = true
+        // **两个都关**。
+        // receiveShadow=false：动漫模型法线平滑、面数低，自阴影（尤其脸和脖子）
+        // 会变成一块块灰斑，看着像黑眼圈（2026-12-02 实测）。
+        // castShadow=false：地面已经换成不接收阴影的椭圆渐变贴图，
+        // 投影没有任何接收者 —— 开着等于每帧白渲染一次全模型的阴影深度图
+        // （283 根骨骼的蒙皮还要再算一遍）。VRM 那边不同，它 receiveShadow=true
+        // 有自阴影，别照抄这里。
+        obj.castShadow = false
         obj.receiveShadow = false
       }
     })

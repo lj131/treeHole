@@ -66,6 +66,15 @@ interface Props {
    * 会用自己的球坐标重算 `camera.position`，所以偏移不会累积，也不会和拖拽打架。
    */
   enableCameraBreath?: boolean;
+  /**
+   * 是否渲染阴影贴图，默认 true。
+   *
+   * VRM 需要（它 `receiveShadow = true`，靠自阴影出立体感）；
+   * MMD 不需要 —— 它关掉了接收阴影（动漫模型自阴影会变成灰斑），
+   * 地面用的又是不接收阴影的椭圆渐变贴图，等于**没有任何接收者**。
+   * 传 false 能省掉每帧一次 2048² 的深度 pass。
+   */
+  enableShadowMap?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -83,6 +92,7 @@ const props = withDefaults(defineProps<Props>(), {
   groundShadowOpacity: 0.7,
   lightScale: 1,
   enableCameraBreath: true,
+  enableShadowMap: true,
 });
 
 /**
@@ -184,8 +194,8 @@ const initScene = () => {
   // 不要动这里 —— 否则 VRM 和背景会一起过曝。
   renderer.toneMappingExposure = 1.0;
 
-  // 启用阴影增强立体感
-  renderer.shadowMap.enabled = true;
+  // 阴影：只有 VRM 用得上（MMD 关掉了接收阴影，地面也不接收）
+  renderer.shadowMap.enabled = props.enableShadowMap;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.shadowMap.autoUpdate = true;
 
@@ -278,7 +288,7 @@ const setupLights = () => {
   // 三点布光增强立体感
   const keyLight = new THREE.DirectionalLight(0xfff5e6, 1.35 * scale);
   keyLight.position.set(2.5, 4, 3);
-  keyLight.castShadow = true;
+  keyLight.castShadow = props.enableShadowMap;
   // 2048 + 贴紧包围盒的阴影相机 = 脚下那圈接触阴影够实、又不至于糊成一片灰
   keyLight.shadow.mapSize.width = 2048;
   keyLight.shadow.mapSize.height = 2048;
@@ -361,10 +371,12 @@ const createContactShadowTexture = (size = 256): THREE.Texture | null => {
 };
 
 /**
- * 把主光的阴影相机贴合模型包围盒。
- * 不这么做的话默认阴影相机覆盖范围过大，接触阴影会糊成一片灰。
+ * 把主光摆到模型斜上方、并让它指向模型中心。
+ *
+ * 这件事**和阴影无关** —— 它决定的是人物身上的明暗交界（尤其脸上的），
+ * 所以必须始终执行；只有"阴影相机范围"那一半才是可选的（`fitShadowCamera`）。
  */
-const fitShadowCamera = (box: THREE.Box3): void => {
+const positionKeyLight = (box: THREE.Box3): void => {
   const light = keyLightRef;
   if (!light) return;
 
@@ -372,19 +384,7 @@ const fitShadowCamera = (box: THREE.Box3): void => {
   const center = box.getCenter(new THREE.Vector3());
   const radius = Math.max(size.x, size.y, size.z) * 0.75 + 0.35;
 
-  const cam = light.shadow.camera as THREE.OrthographicCamera;
-  cam.left = -radius;
-  cam.right = radius;
-  cam.top = radius;
-  cam.bottom = -radius;
-  cam.near = 0.1;
-  cam.far = radius * 8;
-  cam.updateProjectionMatrix();
-
-  // 让主光始终从模型斜上方指向模型中心。
-  // 高度分量要压得比水平分量大 —— 光越接近头顶，投影越收在脚下，
-  // 才是"接触阴影"；光一低，投影就拖成一条长影子，人物看着像站在地板上。
-  //
+  // 高度分量要压得比水平分量大 —— 光越接近头顶，投影越收在脚下；
   // 但**不能纯头顶**：原来用 (0.28, 1, 0.34)，y 归一化后占 0.9，
   // 正对镜头的脸只吃到 0.31 的入射角，脸就一直是灰的（2026-12-02 实测）。
   // 折中到 (0.34, 0.95, 0.42)：正面受光够脸亮起来，仰角仍够高、影子收在脚边。
@@ -395,6 +395,28 @@ const fitShadowCamera = (box: THREE.Box3): void => {
   if (!light.target.parent && scene) scene.add(light.target);
   light.target.position.copy(center);
   light.target.updateMatrixWorld();
+};
+
+/**
+ * 把主光的阴影相机贴合模型包围盒。
+ * 不这么做的话默认阴影相机覆盖范围过大，接触阴影会糊成一片灰。
+ * 只在真的渲染阴影贴图时才需要（MMD 场景不需要，见 `enableShadowMap`）。
+ */
+const fitShadowCamera = (box: THREE.Box3): void => {
+  const light = keyLightRef;
+  if (!light) return;
+
+  const size = box.getSize(new THREE.Vector3());
+  const radius = Math.max(size.x, size.y, size.z) * 0.75 + 0.35;
+
+  const cam = light.shadow.camera as THREE.OrthographicCamera;
+  cam.left = -radius;
+  cam.right = radius;
+  cam.top = radius;
+  cam.bottom = -radius;
+  cam.near = 0.1;
+  cam.far = radius * 8;
+  cam.updateProjectionMatrix();
   light.shadow.needsUpdate = true;
 };
 
@@ -455,8 +477,10 @@ const frameObject = (
     controls.update();
   }
 
-  // 阴影相机跟着模型走（保持主光位置/阴影贴图正确）
-  fitShadowCamera(box);
+  // 主光定位：始终要做（决定脸上的明暗交界），和阴影无关
+  positionKeyLight(box);
+  // 阴影相机只有真的渲染阴影贴图时才需要
+  if (props.enableShadowMap) fitShadowCamera(box);
 
   // 接触阴影贴在脚底，尺寸按角色**实际宽度**给（不是固定圆），
   // 否则瘦角色脚下会拖出一大团、胖角色又盖不住。
