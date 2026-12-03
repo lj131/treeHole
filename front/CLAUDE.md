@@ -172,20 +172,32 @@ dist-electron/                 # 构建后的 Electron 代码
 - **资源 URL 必须过 `toModelUrl()`**：`/models/{token}/...` 是后端地址，直接交给 MMDLoader
   会打到 Vite dev server 的 5173 端口，VMD 会拿到 HTML 而不是二进制。
 - **材质要替换**：MMDToonMaterial 在 three 0.185 下不产出可见像素（几何正常），
-  `upgradeMmdMaterials()` 转为 **`MeshStandardMaterial`**（2026-12-02 从 Lambert 升级），
-  统一 `DoubleSide`（MMD 面序与 glTF 不同，单面剔除会让整块模型消失）。
+  `upgradeMmdMaterials()` 按需转成 **`MeshPhysicalMaterial` / `MeshStandardMaterial`**
+  （2026-12-02 从 Lambert 升级），统一 `DoubleSide`（MMD 面序与 glTF 不同，
+  单面剔除会让整块模型消失）。
+  - **按需分流**：只有用得到 `sheen`/`clearcoat`/`anisotropy` 的材质才上 Physical，
+    其余走 Standard（shader 轻一截）。实测这个模型 20 个 Physical / 6 个 Standard。
   - **别用 MMD 的 `ambient` 当 `emissive`**：它是纯灰 `(0.6,0.6,0.6)`，在 toon shader 里
     是乘贴图用的；直接当自发光会均匀加一层灰 —— 实测就是脸上洗不掉的灰斑。
     固定 `0x0d0d0d` 只留一丝底光。
-  - **按材质名分质感**走 `utils/mmdMaterial.ts`（纯函数 + 单测）：眼睛 roughness 0.16、
-    金属 metalness 0.8、头发 0.38、皮肤 0.58、布料 0.82。统一一个粗糙度会让眼睛变成
-    死板贴纸、金属跟布一样不反光。日文/繁体/简体三种写法都要覆盖（实测神里绫华的
-    材质名是繁体「帶」）。
+  - **按材质名分质感**走 `utils/mmdMaterial.ts`（纯函数 + 19 条单测）：
+    眼睛 rough 0.14 + clearcoat 1.0（泪膜）、牙齿 0.28 + clearcoat 0.45、
+    金属 metalness 0.7、头发 0.52 + anisotropy 0.3 + sheen 0.12、
+    皮肤 0.58 + clearcoat 0.1、布料 0.84 + sheen 0.34（绒感）、睫毛/眉毛 0.5。
+    - **anisotropy 别超过 0.5**：0.85 时头顶会糊成一大片白斑（MMD 头发 UV 走向
+      不统一，方向对不上高光就被拉成大片）。
+    - **日文/繁体/简体三种写法都要覆盖**：实测神里绫华的材质名是繁体「帶」「齒」，
+      只写日文「帯」「歯」会漏掉，那块就退回默认质感。
+    - **MMD 的 `shininess` 普遍是 5**：`roughnessFromShininess` 必须分段处理
+      （30 以下直接给默认 0.68），否则 `1-sqrt(x/200)` 会把它算成 0.84，
+      睫毛/眉毛/牙齿/作者没改名的「新規」全被压成砂纸。
   - **不要指望球面贴图**：很多 MMD 模型的 `envTextureIndex` 全是 -1（没有 matcap），
     头发高光只能靠低 roughness + 轮廓光。
+  - 头顶那条白带**不是渲染 bug**：是 `tex/发.png` 里画好的发丝高光被直射光放大，
+    MMD 原生渲染也是这样。别去调 anisotropy/sheen 追它（追过，白追）。
 - **光照强度不能全局翻倍**：PBR 的 BRDF 除以 π，比 Lambert/MToon 暗一档多，
   MMD 需要约 3 倍；但 VRM 走 MToon，**全局加倍会直接过曝成一片白**。
-  所以 `ThreeScene` 有 `lightScale` prop（默认 1 = 原始强度），只有 `MmdAvatar` 传 3.0。
+  所以 `ThreeScene` 有 `lightScale` prop（默认 1 = 原始强度），只有 `MmdAvatar` 传 2.7。
   `toneMappingExposure` 保持 1.0 —— 它是全局的，会连背景一起提亮。
 - **环境贴图用程序化摄影棚**（`components/3d/studioEnvironment.ts`），
   四块发光面板 + `PMREMGenerator.fromScene()`。外链 HDRI 已删：本机常 404、
@@ -193,6 +205,17 @@ dist-electron/                 # 构建后的 Electron 代码
 - **接触阴影是椭圆渐变，不是真实投影**：`ShadowMaterial` 在卡片上会拖出很远的长影子、
   边缘一条硬线，而且它不支持 `alphaMap` 没法柔化。现在用径向渐变贴图 +
   `MeshBasicMaterial`，尺寸按角色实际宽度给。浓度 0.7 —— 深色卡片上 0.4 几乎看不见。
+- **镜头呼吸**（`enableCameraBreath`，默认开）：极缓慢的视点漂移，幅度 =
+  相机距离 × 0.0012（约 3px）。必须在 `controls.update()` **之后**叠加一帧偏移 ——
+  OrbitControls 每帧用球坐标重算 `camera.position`，偏移不会累积；没有 controls 时
+  要从 `cameraBasePosition` 重算，否则会一直往一个方向飘。
+- **头发/裙摆/丝带摆动**：`parseMmdBoneChain` 自动识别 `xxx_N_M` 形式的物理骨骼链，
+  `swayAngle` 按"根部几乎不动、末梢最大、相位沿链延迟"算摆角。MMDLoader **不解析物理**，
+  不自己做的话这些骨骼永远静止、头发像块板子。有 VMD 时权重降到 0.35。
+  只认髮/帶/裙/袖/リボン 等关键词，避免误伤手指支撑骨。
+- **加载进度**：`loader.load()` 的 onProgress 只覆盖主文件（0–92%），贴图是 MMDLoader
+  内部异步加载的、不上报 —— 所以主文件到顶后用 trickle 缓慢爬到 98% 再跳 100%，
+  别让进度条卡住不动。卸载/失败时一定要停掉 trickle 定时器。
 - 表情/眨眼/嘴型走 morph target（日文名优先、英文别名兜底）；VMD 用 `AnimationMixer`
   循环播放，且每帧先撤销上一帧叠加的骨骼偏移再更新 mixer，避免无动画轨道的骨骼漂移。
 - **动作层（2026-12-02）**：VMD 按 URL 缓存 clip/action，切 `active_motion` 用
