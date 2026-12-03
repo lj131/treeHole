@@ -19,7 +19,10 @@
 
     <div v-if="loading" class="loading-overlay">
       <div class="loading-spinner" />
-      <span class="loading-text">加载 MMD 模型中...</span>
+      <span class="loading-text">{{ loadingText }}</span>
+      <div class="loading-track">
+        <div class="loading-fill" :style="{ width: `${loadProgress}%` }" />
+      </div>
     </div>
 
     <div v-if="error" class="error-overlay">
@@ -41,7 +44,7 @@
  * - 头/颈/上半身/眼睛走骨骼名匹配（MMD 标准骨骼名是日文）；
  * - VMD 用 AnimationMixer 播放，且每帧在我们的 morph 之前更新，表情不会被动画吞掉。
  */
-import { ref, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import * as THREE from 'three'
 import ThreeScene from './ThreeScene.vue'
 import { MMDLoader } from '@/vendor/mmd/MMDLoader.js'
@@ -145,6 +148,23 @@ const emit = defineEmits<{
 const sceneRef = ref<InstanceType<typeof ThreeScene>>()
 const loading = ref(false)
 const error = ref<string | null>(null)
+/**
+ * 加载进度 0–100。
+ *
+ * 只反映**主模型文件**的下载（MMDLoader 的 onProgress 只覆盖它）；
+ * 贴图是 MMDLoader 内部用 TextureLoader 异步加载的，不上报进度。
+ * 所以主文件到 100% 后，进度条停在 92% 左右等贴图解码完，再跳到 100% ——
+ * 比一直转圈、然后"啪"一下出模型要好。
+ */
+const loadProgress = ref(0)
+const loadingText = computed(() => {
+  const p = loadProgress.value
+  if (p < 30) return '加载模型中…'
+  if (p < 92) return '读取贴图…'
+  return '准备渲染…'
+})
+/** 主文件下载完后，把进度从 92 缓慢爬到 98 的定时器（贴图阶段没有真实进度） */
+let progressTrickle: number | null = null
 
 let scene: THREE.Scene | null = null
 let currentRoot: THREE.Group | null = null
@@ -392,10 +412,13 @@ function disposeModel(): void {
  * Lambert 只有纯漫反射 —— 没有高光、没有粗糙度、不吃 IBL，光从哪来都一个亮度。
  * 实测效果就是"整件衣服像贴了张纸"，头发一坨死黑，脸惨白（2026-12-02）。
  *
- * 换成 MeshStandardMaterial 后：
- * - `scene.environment`（摄影棚环境贴图）参与 IBL → 布料有体积、金属饰件有反射；
- * - `roughness` 让不同材质有不同高光宽度（皮肤细腻、布料哑光）；
- * - `metalness` 保持 0：MMD 没有金属度概念，金色靠贴图 + 环境反射表现。
+ * 材质按需二选一（`mmdMaterialProfile` 决定）：
+ * - 用得到 sheen / clearcoat / anisotropy 的（头发、布料、皮肤、眼睛）
+ *   → `MeshPhysicalMaterial`，这些物理层正是"布料 vs 塑料"的分水岭；
+ * - 其余 → `MeshStandardMaterial`，shader 轻一截，没必要为用不到的层付费。
+ *
+ * 两者都吃 `scene.environment`（摄影棚 IBL）：
+ * 布料有体积、金属饰件有反射，这是纯 Lambert 给不了的。
  */
 function upgradeMmdMaterials(root: THREE.Object3D): void {
   root.traverse((obj) => {
@@ -405,7 +428,16 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
       if (material.type !== 'MMDToonMaterial') return material
       const src = material as THREE.MeshToonMaterial
       const profile = mmdMaterialProfile(src.name, (src as unknown as { shininess?: number }).shininess)
-      const next = new THREE.MeshPhysicalMaterial({
+
+      // 只有真的用得到 sheen / clearcoat / anisotropy 的材质才上
+      // MeshPhysicalMaterial。它的 shader 比 Standard 重一截（多一整套
+      // 物理层分支），大部分材质（默认/皮肤/金属）用不到，没必要付这个成本。
+      const needsPhysical
+        = (profile.sheen ?? 0) > 0
+        || (profile.clearcoat ?? 0) > 0
+        || (profile.anisotropy ?? 0) > 0
+
+      const base = {
         color: src.color?.clone() ?? new THREE.Color(0xffffff),
         // MMD 的 ambient 是 (0.6,0.6,0.6) 这种**纯灰**，在 toon shader 里是
         // 乘贴图用的；直接当 emissive 会均匀加一层灰 —— 实测就是脸上那层
@@ -425,16 +457,20 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
         roughness: profile.roughness,
         metalness: profile.metalness,
         envMapIntensity: profile.envMapIntensity,
-        // 以下是 MeshPhysicalMaterial 独有的物理层，默认全关（0），
-        // 只有对应材质类别才打开。
-        sheen: profile.sheen ?? 0,
-        sheenColor: new THREE.Color(profile.sheenColor ?? 0xffffff),
-        sheenRoughness: profile.sheenRoughness ?? 1,
-        clearcoat: profile.clearcoat ?? 0,
-        clearcoatRoughness: profile.clearcoatRoughness ?? 0,
-        anisotropy: profile.anisotropy ?? 0,
-        anisotropyRotation: profile.anisotropyRotation ?? 0,
-      })
+      }
+
+      const next = needsPhysical
+        ? new THREE.MeshPhysicalMaterial({
+            ...base,
+            sheen: profile.sheen ?? 0,
+            sheenColor: new THREE.Color(profile.sheenColor ?? 0xffffff),
+            sheenRoughness: profile.sheenRoughness ?? 1,
+            clearcoat: profile.clearcoat ?? 0,
+            clearcoatRoughness: profile.clearcoatRoughness ?? 0,
+            anisotropy: profile.anisotropy ?? 0,
+            anisotropyRotation: profile.anisotropyRotation ?? 0,
+          })
+        : new THREE.MeshStandardMaterial(base)
       // MMD 的半透明裙摆/头发依赖材质排序，保留原来的 polygonOffset 与渲染顺序
       next.polygonOffset = src.polygonOffset
       next.polygonOffsetFactor = src.polygonOffsetFactor
@@ -520,11 +556,27 @@ async function loadMotion(root: THREE.Group, url: string): Promise<void> {
   }
 }
 
+/** 主文件下载完后启动：贴图阶段没有真实进度，缓慢往 98% 爬，避免进度条卡住不动 */
+function startProgressTrickle(): void {
+  stopProgressTrickle()
+  progressTrickle = window.setInterval(() => {
+    if (loadProgress.value < 98) loadProgress.value += 1
+  }, 140)
+}
+
+function stopProgressTrickle(): void {
+  if (progressTrickle !== null) {
+    window.clearInterval(progressTrickle)
+    progressTrickle = null
+  }
+}
+
 async function loadModel(url: string): Promise<void> {
   if (!url || !scene) return
   if (url === currentModelUrl && currentRoot) return
 
   loading.value = true
+  loadProgress.value = 0
   error.value = null
   disposeModel()
 
@@ -533,7 +585,26 @@ async function loadModel(url: string): Promise<void> {
     if (props.mmd?.resource_path) {
       loader.setResourcePath(toModelUrl(props.mmd.resource_path))
     }
-    const root = await loader.loadAsync(url)
+    // 用 load() 而不是 loadAsync()：要拿 onProgress 做进度条。
+    // 主文件 0–92%，剩下的贴图解码阶段用 trickle 缓慢推进（没有真实进度）。
+    const root = await new Promise<THREE.Group>((resolve, reject) => {
+      loader.load(
+        url,
+        (loaded) => {
+          stopProgressTrickle()
+          loadProgress.value = 100
+          resolve(loaded as THREE.Group)
+        },
+        (event) => {
+          const e = event as ProgressEvent
+          if (!e?.lengthComputable || !e.total) return
+          const ratio = e.loaded / e.total
+          loadProgress.value = Math.min(92, Math.round(ratio * 92))
+          if (ratio >= 1) startProgressTrickle()
+        },
+        (err) => reject(err),
+      )
+    })
     // 切组件/卸载期间 scene 可能已清空，别再往已释放的场景里塞东西。
     if (!scene) return
 
@@ -596,6 +667,7 @@ async function loadModel(url: string): Promise<void> {
     error.value = err instanceof Error ? err.message : 'MMD 模型加载失败'
     emit('loadError', error.value)
   } finally {
+    stopProgressTrickle()
     loading.value = false
   }
 }
@@ -903,6 +975,7 @@ watch(
 onBeforeUnmount(() => {
   lipSyncEngine.dispose()
   clearCue()
+  stopProgressTrickle()
   disposeModel()
   scene = null
 })
@@ -972,6 +1045,12 @@ defineExpose({
   pointer-events: none;
 }
 
+/* 加载中：转圈 + 文案 + 细进度条，竖着排在中间 */
+.loading-overlay {
+  flex-direction: column;
+  gap: 8px;
+}
+
 .loading-spinner {
   width: 22px;
   height: 22px;
@@ -979,7 +1058,22 @@ defineExpose({
   border-top-color: #fff;
   border-radius: 50%;
   animation: mmd-spin 0.9s linear infinite;
-  margin-right: 8px;
+}
+
+/* 进度条：1px 细线，低调不抢戏，但能看出"在动"而不是卡死 */
+.loading-track {
+  width: 96px;
+  height: 2px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.loading-fill {
+  height: 100%;
+  background: rgba(255, 255, 255, 0.72);
+  /* 只对宽度做过渡：贴图阶段是逐格递增的，直接跳会显得一顿一顿 */
+  transition: width 0.18s linear;
 }
 
 .loading-text,

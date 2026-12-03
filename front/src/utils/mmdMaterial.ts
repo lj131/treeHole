@@ -114,6 +114,34 @@ const RULES: readonly Rule[] = [
     },
   },
   {
+    // 牙齿：釉质是人体最光滑的表面之一，比皮肤亮得多。
+    // 不单独给规则的话会掉到默认值，笑起来是一口"粉笔牙"。
+    // 日文「歯」/ 繁体「齒」/ 简体「齿」三种写法都要写 —— 这个模型用的就是
+    // 繁体「齒」，只写日文会漏（同一个坑在布料「帶」上已经踩过一次）。
+    keywords: ['歯', '齒', '齿', '牙', 'teeth', 'tooth'],
+    profile: {
+      roughness: 0.28,
+      metalness: 0,
+      envMapIntensity: 1.2,
+      clearcoat: 0.45,
+      clearcoatRoughness: 0.15,
+    },
+  },
+  {
+    // 睫毛 / 眉毛：毛发，跟头发同源但更细，高光不该像头发那样成条。
+    // 必须排在布料前面 —— 「睫」「眉」不含布料关键词，但如果哪天有人
+    // 加了宽泛规则，顺序错了就会被抢走。
+    keywords: ['睫', 'まつげ', 'まつ毛', 'eyelash', '眉', 'まゆ', 'eyebrow'],
+    profile: {
+      roughness: 0.5,
+      metalness: 0,
+      envMapIntensity: 1.2,
+      sheen: 0.1,
+      sheenColor: 0xf6f0ea,
+      sheenRoughness: 0.8,
+    },
+  },
+  {
     // 布料：哑光 + 绒感。
     // 繁体/日文/简体三种写法都要覆盖 —— 实测神里绫华.zip 的材质名就是
     // 「帶」「帶內」（繁体），只写日文「帯」会漏掉，那块就退回默认粗糙度。
@@ -142,23 +170,29 @@ const DEFAULT_PROFILE: MmdMaterialProfile = {
   envMapIntensity: 1.0,
 }
 
-/** 默认粗糙度由 shininess 反推时的上下界 */
+/** 默认粗糙度由 shininess 反推时的下界（上界就是 DEFAULT_PROFILE.roughness） */
 const ROUGHNESS_MIN = 0.42
-const ROUGHNESS_MAX = 0.86
 
 /**
  * 由 MMD 的 `shininess` 推默认粗糙度。
  *
- * Blinn-Phong 指数越大 → 高光越锐 → PBR 粗糙度越低。
- * 用 sqrt 是因为两者的响应曲线不是线性的：shininess 从 5 到 50 变化很大，
- * 50 到 200 变化很小，开方后能把这段落映射得均匀些。
+ * **注意 MMD 的 shininess 普遍很小**（实测神里绫华全部是 5）。原来的
+ * `1 - sqrt(shininess/200)` 会把它算成 0.84 —— 等于把所有没被规则命中的
+ * 材质（睫毛、眉毛、牙齿、作者没改名的「新規」）都压成砂纸质感。
+ *
+ * 现在按"分段"理解：30 以下都算哑光（直接用默认 0.68），
+ * 只有明显更高的 shininess 才逐步降低粗糙度。这样更符合作者本意 ——
+ * 写 5 就是没打算做高光，不是想表达"极粗糙"。
  */
 export function roughnessFromShininess(shininess: number | null | undefined): number {
   if (typeof shininess !== 'number' || !Number.isFinite(shininess) || shininess <= 0) {
     return DEFAULT_PROFILE.roughness
   }
-  const raw = 1 - Math.sqrt(Math.min(shininess, 200) / 200)
-  return Math.min(ROUGHNESS_MAX, Math.max(ROUGHNESS_MIN, raw))
+  const MATTE_CEILING = 30
+  if (shininess <= MATTE_CEILING) return DEFAULT_PROFILE.roughness
+
+  const t = Math.min(1, (shininess - MATTE_CEILING) / (200 - MATTE_CEILING))
+  return DEFAULT_PROFILE.roughness - t * (DEFAULT_PROFILE.roughness - ROUGHNESS_MIN)
 }
 
 /**

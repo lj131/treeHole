@@ -98,3 +98,35 @@ describe('roughnessFromShininess', () => {
     expect(roughnessFromShininess(Number.NaN)).toBe(0.68)
   })
 })
+
+describe('mmdMaterialProfile — 面部细节', () => {
+  it('牙齿比皮肤亮（釉质光泽）', () => {
+    const teeth = mmdMaterialProfile('齒')
+    const skin = mmdMaterialProfile('肌')
+    expect(teeth.roughness).toBeLessThan(skin.roughness)
+    expect(teeth.clearcoat ?? 0).toBeGreaterThan(0.3)
+  })
+
+  it('睫毛/眉毛不被布料规则抢走（不是 0.84 的砂纸感）', () => {
+    for (const name of ['睫', '二重', '眉', 'まつげ']) {
+      const p = mmdMaterialProfile(name)
+      expect(p.roughness).toBeLessThan(0.7)
+    }
+  })
+})
+
+describe('roughnessFromShininess — MMD 的 shininess 普遍很小', () => {
+  it('shininess=5（这个模型的常见值）走默认粗糙度，不是砂纸', () => {
+    expect(roughnessFromShininess(5)).toBe(0.68)
+  })
+
+  it('30 以下都是哑光默认值', () => {
+    expect(roughnessFromShininess(1)).toBe(0.68)
+    expect(roughnessFromShininess(30)).toBe(0.68)
+  })
+
+  it('明显更高的 shininess 才降低粗糙度', () => {
+    expect(roughnessFromShininess(120)).toBeLessThan(0.68)
+    expect(roughnessFromShininess(200)).toBeCloseTo(0.42, 5)
+  })
+})
