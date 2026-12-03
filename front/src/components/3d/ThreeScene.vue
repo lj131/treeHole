@@ -25,6 +25,11 @@ import { ParticleField } from './ParticleField';
 import { computeFraming, type Framing } from '@/utils/avatar3d';
 import { createNightBackgroundTexture } from './sceneBackground';
 import { createStudioEnvironment } from './studioEnvironment';
+import {
+  computeRenderBudget,
+  stepAdaptiveQuality,
+  type AdaptiveState,
+} from '@/utils/renderBudget';
 
 export type { Framing };
 
@@ -127,6 +132,8 @@ let backgroundTexture: THREE.Texture | null = null;
  * 镜头呼吸每帧都从这个基准加偏移，否则没有 OrbitControls 时会累积漂移。
  */
 let cameraBasePosition: THREE.Vector3 | null = null;
+/** 自适应画质状态：连续掉帧时把像素密度降下来（只降不升，避免闪烁） */
+let adaptiveState: AdaptiveState = { pixelRatio: 2, lowFpsSeconds: 0 };
 
 const containerStyle = computed(() => ({
   width: `${props.width}px`,
@@ -160,7 +167,16 @@ const initScene = () => {
     powerPreference: 'high-performance',
   });
   renderer.setSize(props.width, props.height);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  // 按设备能力定初始像素密度：物理材质 + 2048 阴影在弱设备上很吃填充率，
+  // 宁可少要一点分辨率也别卡（见 utils/renderBudget.ts）。
+  const budget = computeRenderBudget({
+    cores: navigator.hardwareConcurrency,
+    memoryGb: (navigator as unknown as { deviceMemory?: number }).deviceMemory,
+    isMobile: /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent),
+    devicePixelRatio: window.devicePixelRatio,
+  });
+  adaptiveState = { pixelRatio: budget.pixelRatio, lowFpsSeconds: 0 };
+  renderer.setPixelRatio(budget.pixelRatio);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   // 曝光保持 1.0：它是**全局**的，会把背景一起提亮。
@@ -462,6 +478,16 @@ const startRenderLoop = () => {
 
     const delta = clock.getDelta();
     emit('frame', delta);
+
+    // 自适应画质：连续 2.5 秒低于 38fps 就降一档像素密度。
+    // 只降不升 —— 反复升降会让画面闪烁，比一直低一档更难受。
+    const quality = stepAdaptiveQuality(adaptiveState, delta, delta);
+    adaptiveState = quality.state;
+    if (quality.changed) {
+      renderer.setPixelRatio(adaptiveState.pixelRatio);
+      renderer.setSize(props.width, props.height);
+      composer?.setSize(props.width, props.height);
+    }
 
     // controls.update() 必须在前：它会用自己的球坐标重算 camera.position，
     // 我们随后叠加的偏移只影响这一帧，不会累积成漂移。
