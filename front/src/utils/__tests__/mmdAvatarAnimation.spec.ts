@@ -4,6 +4,7 @@ import {
   advanceMmdIdlePose,
   expressionAccents,
   blendMmdExpressions,
+  breathProfile,
   blinkEnvelope,
   clamp01,
   BLINK_LEFT_MORPHS,
@@ -295,5 +296,70 @@ describe('expressionAccents — 表情辅助层', () => {
         expect(ACCENT_MORPH_NAMES).toContain(name)
       }
     }
+  })
+})
+
+describe('nextBlinkDelay — 眨眼频率随情绪变化', () => {
+  const mid = () => 0.5
+
+  it('笑的时候比中性眨得更勤', () => {
+    expect(nextBlinkDelay(mid, false, 'happy')).toBeLessThan(nextBlinkDelay(mid, false, 'neutral'))
+  })
+
+  it('惊讶时几乎不眨（间隔最长）', () => {
+    const surprised = nextBlinkDelay(mid, false, 'surprised')
+    for (const e of ['neutral', 'happy', 'sad', 'angry', 'relaxed'] as const) {
+      expect(surprised).toBeGreaterThan(nextBlinkDelay(mid, false, e))
+    }
+  })
+
+  it('低落时比中性慢', () => {
+    expect(nextBlinkDelay(mid, false, 'sad')).toBeGreaterThan(nextBlinkDelay(mid, false, 'neutral'))
+  })
+
+  it('连眨间隔固定很短，与情绪无关', () => {
+    const a = nextBlinkDelay(mid, true, 'happy')
+    const b = nextBlinkDelay(mid, true, 'sad')
+    expect(a).toBeCloseTo(b, 5)
+    expect(a).toBeLessThan(0.35)
+  })
+
+  it('缺省参数仍返回合理值（向后兼容）', () => {
+    const d = nextBlinkDelay(mid)
+    expect(d).toBeGreaterThan(1)
+    expect(d).toBeLessThan(9)
+  })
+})
+
+describe('breathProfile — 呼吸随情绪变化', () => {
+  it('生气比放松呼吸快', () => {
+    expect(breathProfile('angry').speed).toBeGreaterThan(breathProfile('relaxed').speed)
+  })
+
+  it('惊讶是快而浅（速度最快、幅度最小之一）', () => {
+    const surprised = breathProfile('surprised')
+    const neutral = breathProfile('neutral')
+    expect(surprised.speed).toBeGreaterThan(neutral.speed)
+    expect(surprised.amplitude).toBeLessThan(neutral.amplitude)
+  })
+
+  it('放松比中性慢而深', () => {
+    const relaxed = breathProfile('relaxed')
+    const neutral = breathProfile('neutral')
+    expect(relaxed.speed).toBeLessThan(neutral.speed)
+    expect(relaxed.amplitude).toBeGreaterThan(neutral.amplitude)
+  })
+
+  it('幅度都在安全区间内（MMD 骨骼轴向因模型而异，大了会穿模）', () => {
+    for (const e of ['neutral', 'happy', 'sad', 'angry', 'relaxed', 'surprised'] as const) {
+      const p = breathProfile(e)
+      expect(p.amplitude).toBeLessThan(0.04)
+      expect(p.speed).toBeGreaterThan(0.5)
+      expect(p.speed).toBeLessThan(2.5)
+    }
+  })
+
+  it('缺省走中性', () => {
+    expect(breathProfile()).toEqual(breathProfile('neutral'))
   })
 })

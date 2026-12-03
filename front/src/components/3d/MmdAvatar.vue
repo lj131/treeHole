@@ -57,6 +57,7 @@ import {
   advanceMmdIdlePose,
   ACCENT_MORPH_NAMES,
   blendMmdExpressions,
+  breathProfile,
   blinkEnvelope,
   clamp01,
   EXPRESSION_MORPHS,
@@ -779,7 +780,12 @@ function applyAnimations(delta: number): void {
     applyBlink(blinkEnvelope(blinkProgress))
     if (blinkProgress >= 1) {
       blinkProgress = -1
-      nextBlinkAt = clockElapsed + nextBlinkDelay(Math.random, Math.random() < 0.18)
+      // 眨眼间隔跟当前情绪走：笑时更勤、惊讶时几乎不眨（见 nextBlinkDelay）
+      nextBlinkAt = clockElapsed + nextBlinkDelay(
+        Math.random,
+        Math.random() < 0.18,
+        activeExpression,
+      )
     }
   }
 
@@ -823,7 +829,9 @@ function applyAnimations(delta: number): void {
 
   const followX = props.enableBodyFollow ? gazeX * 0.12 : 0
   const followY = props.enableBodyFollow ? gazeY * 0.08 : 0
-  const breath = Math.sin(clockElapsed * 1.1) * 0.018
+  // 呼吸随情绪走：激动时快而浅、放松时慢而深（见 breathProfile）
+  const breathShape = breathProfile(activeExpression)
+  const breath = Math.sin(clockElapsed * breathShape.speed) * breathShape.amplitude
   const applyBone = (bone: THREE.Bone | null, x: number, y: number, z: number) => {
     if (!bone) return
     bone.rotation.x += x

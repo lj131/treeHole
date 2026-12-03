@@ -201,8 +201,30 @@ export function blinkEnvelope(progress: number): number {
 }
 
 /** 连眨间隔明显短于普通眨眼；rng 注入便于单测。 */
-export function nextBlinkDelay(rng: () => number = Math.random, isPair = false): number {
-  return isPair ? 0.16 + rng() * 0.12 : 2 + rng() * 4
+/**
+ * 每种情绪下的眨眼间隔区间（秒）。
+ *
+ * 真人不是固定频率眨眼：笑的时候会眯眼、眨得更勤；惊讶时瞪大眼、几乎不眨；
+ * 低落时眨眼慢而重。固定 2–6 秒会让角色看起来像定时器驱动的机器。
+ */
+const BLINK_INTERVAL_BY_EXPRESSION: Record<MmdExpression, readonly [number, number]> = {
+  neutral: [2.0, 5.0],
+  happy: [1.4, 3.2],
+  relaxed: [2.5, 6.0],
+  sad: [2.8, 6.5],
+  angry: [2.2, 5.0],
+  surprised: [4.0, 8.0],
+}
+
+export function nextBlinkDelay(
+  rng: () => number = Math.random,
+  isPair = false,
+  expression: MmdExpression = 'neutral',
+): number {
+  // 连眨只间隔 0.16–0.28 秒，和情绪无关
+  if (isPair) return 0.16 + rng() * 0.12
+  const [min, max] = BLINK_INTERVAL_BY_EXPRESSION[expression] ?? BLINK_INTERVAL_BY_EXPRESSION.neutral
+  return min + rng() * (max - min)
 }
 
 /** MMD 骨骼 idle 姿势。数值比 VRM 保守：MMD 的骨骼轴向因模型而异，幅度大了容易穿模。 */
@@ -411,4 +433,32 @@ export function swayOptionsForChain(chain: string): SwayOptions {
     speed: 1.05 + jitter * 0.3,
     phase: jitter * Math.PI * 2,
   }
+}
+
+/**
+ * 呼吸曲线参数：随情绪变化。
+ *
+ * 固定频率的呼吸是"机械感"最明显的来源之一 —— 真人激动时呼吸又快又浅、
+ * 放松时又慢又深、被吓到会先短促吸一口气。
+ *
+ * `speed` 是角速度（越大越快），`amplitude` 是胸腔起伏的旋转量（弧度）。
+ * 数值刻意保守：MMD 骨骼轴向因模型而异，幅度大了容易穿模。
+ */
+export interface BreathProfile {
+  speed: number
+  amplitude: number
+}
+
+const BREATH_BY_EXPRESSION: Record<MmdExpression, BreathProfile> = {
+  neutral: { speed: 1.1, amplitude: 0.018 },
+  relaxed: { speed: 0.9, amplitude: 0.024 },
+  happy: { speed: 1.25, amplitude: 0.022 },
+  sad: { speed: 0.85, amplitude: 0.02 },
+  angry: { speed: 1.6, amplitude: 0.026 },
+  // 惊讶：快而浅，像倒吸一口气
+  surprised: { speed: 1.9, amplitude: 0.012 },
+}
+
+export function breathProfile(expression: MmdExpression = 'neutral'): BreathProfile {
+  return BREATH_BY_EXPRESSION[expression] ?? BREATH_BY_EXPRESSION.neutral
 }
