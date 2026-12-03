@@ -30,11 +30,19 @@ export const EXPRESSION_MORPHS: Record<Exclude<MmdExpression, 'neutral'>, readon
 }
 
 export const BLINK_MORPHS: readonly string[] = ['まばたき', '瞬き', 'blink', 'eyeblink']
+/**
+ * 单眼闭（左右分开）。
+ *
+ * 「ウィンク」是 MMD 里最常见的单眼闭 morph。实测神里绫华模型只有
+ * `ウィンク` / `ウィンク右`，**没有** `左まばたき` —— 别名里不写它，
+ * 左右眼差异眨眼就永远回落到双眼的 `まばたき`，白做。
+ * （`ウィンク２` 是另一种眼型，不确定左右归属，不放进来自动匹配。）
+ */
 export const BLINK_LEFT_MORPHS: readonly string[] = [
-  '左まばたき', '左瞬き', '左目閉じ', 'blink_l', 'blinkleft', 'lefteyeblink',
+  '左まばたき', '左瞬き', '左目閉じ', 'ウィンク', 'blink_l', 'blinkleft', 'lefteyeblink',
 ]
 export const BLINK_RIGHT_MORPHS: readonly string[] = [
-  '右まばたき', '右瞬き', '右目閉じ', 'blink_r', 'blinkright', 'righteyeblink',
+  '右まばたき', '右瞬き', '右目閉じ', 'ウィンク右', 'blink_r', 'blinkright', 'righteyeblink',
 ]
 
 /** 三档嘴型。多别名是为了兼容不同模型的命名习惯，写入时按 mesh+index 去重。 */
@@ -122,8 +130,48 @@ export function blendMmdExpressions(
   return result
 }
 
-/** 响度 → 近似 viseme。没有音素信息，三档足够让嘴型不再是单一开合。 */
-export function visemeFromIntensity(intensity: number): MmdViseme {
+/**
+ * 表情的**辅助 morph**：主 morph 之外再补一层局部细节。
+ *
+ * 为什么需要：`笑い` / `悲しみ` 这类整体 morph 主要改眼部，嘴角常常只有一点点。
+ * 补一层 `口角上げ` / `口角下げ` 能让"笑"真的往上翘、"难过"真的往下垂 ——
+ * 这是"表情到位"和"只是换了张脸"的区别。
+ *
+ * 权重乘一个小于 1 的系数：辅助层只负责补细节，压过主 morph 会变成歪嘴。
+ * 写入时同一 mesh+index 会去重取最大，所以和主 morph 撞了也不会叠加。
+ */
+interface AccentRule {
+  from: Exclude<MmdExpression, 'neutral'>
+  morphs: readonly string[]
+  scale: number
+}
+
+const ACCENT_RULES: readonly AccentRule[] = [
+  { from: 'happy', morphs: ['口角上げ', '口角上', 'mouthsmile'], scale: 0.45 },
+  { from: 'sad', morphs: ['口角下げ', '口角下', 'mouthfrown'], scale: 0.4 },
+  { from: 'angry', morphs: ['口角下げ', '口角下'], scale: 0.28 },
+]
+
+/** 所有辅助 morph 名，供 `clearManagedMorphs()` 一并管理（否则 VMD 会抢） */
+export const ACCENT_MORPH_NAMES: readonly string[] = ACCENT_RULES.flatMap((r) => r.morphs)
+
+export interface MmdExpressionAccent {
+  morphs: readonly string[]
+  weight: number
+}
+
+/** 把混合后的表情权重展开成需要额外写入的辅助 morph 列表 */
+export function expressionAccents(weights: ExpressionWeights): MmdExpressionAccent[] {
+  const out: MmdExpressionAccent[] = []
+  for (const rule of ACCENT_RULES) {
+    const base = clamp01(weights[rule.from] ?? 0)
+    if (base <= 0.001) continue
+    out.push({ morphs: rule.morphs, weight: clamp01(base * rule.scale) })
+  }
+  return out
+}
+
+/** 响度 → 近似 viseme。没有音素信息，三档足够让嘴型不再是单一开合。 */export function visemeFromIntensity(intensity: number): MmdViseme {
   const i = clamp01(intensity)
   if (i < 0.03) return 'neutral'
   if (i >= 0.65) return 'aa'

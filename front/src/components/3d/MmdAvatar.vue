@@ -54,10 +54,12 @@ import type { AvatarCueKind } from '@/utils/avatarCue'
 import type { MmdAssets } from '@/types/api'
 import {
   advanceMmdIdlePose,
+  ACCENT_MORPH_NAMES,
   blendMmdExpressions,
   blinkEnvelope,
   clamp01,
   EXPRESSION_MORPHS,
+  expressionAccents,
   IDLE_WEIGHT_WITH_MOTION,
   isSwayChain,
   MOTION_FADE_SECONDS,
@@ -311,6 +313,7 @@ function indexMorphs(root: THREE.Object3D): void {
 const MANAGED_MORPH_KEYS = new Set<string>(
   [
     ...Object.values(EXPRESSION_MORPHS).flat(),
+    ...ACCENT_MORPH_NAMES,
     ...BLINK_MORPHS,
     ...BLINK_LEFT_MORPHS,
     ...BLINK_RIGHT_MORPHS,
@@ -757,6 +760,10 @@ function applyAnimations(delta: number): void {
   for (const key of Object.keys(finalExpressions) as AvatarExpression[]) {
     if (key === 'neutral') continue
     addMorph(EXPRESSION_MORPHS[key], finalExpressions[key])
+  }
+  // ②b 辅助层：嘴角上扬/下垂。主 morph 管眼睛，这层补嘴型细节。
+  for (const accent of expressionAccents(finalExpressions)) {
+    addMorph(accent.morphs, accent.weight)
   }
 
   // ③ 眨眼：150ms smoothstep；18% 概率连眨，左右眼强度差 4%。

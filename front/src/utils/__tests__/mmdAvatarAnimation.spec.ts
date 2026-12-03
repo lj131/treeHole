@@ -1,9 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  ACCENT_MORPH_NAMES,
   advanceMmdIdlePose,
+  expressionAccents,
   blendMmdExpressions,
   blinkEnvelope,
   clamp01,
+  BLINK_LEFT_MORPHS,
+  BLINK_MORPHS,
+  BLINK_RIGHT_MORPHS,
   isSwayChain,
   MOTION_FADE_SECONDS,
   NEUTRAL_MMD_POSE,
@@ -233,5 +238,62 @@ describe('swayOptionsForChain', () => {
 
   it('同一条链每次调用结果稳定', () => {
     expect(swayOptionsForChain('左髮')).toEqual(swayOptionsForChain('左髮'))
+  })
+})
+
+describe('眨眼 morph 别名', () => {
+  it('左右眼列表包含 MMD 常见的 wink 写法', () => {
+    expect(BLINK_LEFT_MORPHS).toContain('ウィンク')
+    expect(BLINK_RIGHT_MORPHS).toContain('ウィンク右')
+  })
+
+  it('左右眼不共用同一个 morph（否则等于双眼眨）', () => {
+    const overlap = BLINK_LEFT_MORPHS.filter((n) => BLINK_RIGHT_MORPHS.includes(n))
+    expect(overlap).toEqual([])
+  })
+
+  it('双眼 blink 和单眼 wink 是两套（不能互相串）', () => {
+    for (const name of BLINK_LEFT_MORPHS) {
+      expect(BLINK_MORPHS).not.toContain(name)
+    }
+    for (const name of BLINK_RIGHT_MORPHS) {
+      expect(BLINK_MORPHS).not.toContain(name)
+    }
+  })
+})
+
+describe('expressionAccents — 表情辅助层', () => {
+  it('笑的时候补嘴角上扬', () => {
+    const w = { ...zeroExpressionWeights(), happy: 1 }
+    const accents = expressionAccents(w)
+    expect(accents.length).toBe(1)
+    expect(accents[0]!.morphs).toContain('口角上げ')
+    expect(accents[0]!.weight).toBeGreaterThan(0)
+    expect(accents[0]!.weight).toBeLessThan(1)
+  })
+
+  it('难过/生气补嘴角下垂', () => {
+    for (const key of ['sad', 'angry'] as const) {
+      const accents = expressionAccents({ ...zeroExpressionWeights(), [key]: 1 })
+      expect(accents.some((a) => a.morphs.includes('口角下げ'))).toBe(true)
+    }
+  })
+
+  it('中性表情不产生任何辅助 morph', () => {
+    expect(expressionAccents(zeroExpressionWeights())).toEqual([])
+  })
+
+  it('辅助层权重永远小于主表情（不能压过主 morph 变成歪嘴）', () => {
+    const accents = expressionAccents({ ...zeroExpressionWeights(), happy: 1 })
+    expect(accents[0]!.weight).toBeLessThan(0.6)
+  })
+
+  it('辅助 morph 名都在可管理列表里（否则 VMD 会抢通道）', () => {
+    const accents = expressionAccents({ ...zeroExpressionWeights(), happy: 1, sad: 1 })
+    for (const a of accents) {
+      for (const name of a.morphs) {
+        expect(ACCENT_MORPH_NAMES).toContain(name)
+      }
+    }
   })
 })
