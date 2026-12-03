@@ -88,8 +88,8 @@ const props = withDefaults(defineProps<Props>(), {
   framing: 'full',
   enableGroundShadow: true,
   // 深色卡片上阴影本来就难看清（背景 #1e1a2e 和纯黑只差 30 级亮度），
-  // 0.4 几乎看不见、人物像浮空；0.7 才看得出"踩在卡片上"。
-  groundShadowOpacity: 0.7,
+  // 0.4 几乎看不见、人物像浮空；0.65 配陡渐变才既有存在感又不脏。
+  groundShadowOpacity: 0.65,
   lightScale: 1,
   enableCameraBreath: true,
   enableShadowMap: true,
@@ -358,9 +358,12 @@ const createContactShadowTexture = (size = 256): THREE.Texture | null => {
   if (!ctx) return null;
 
   const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
-  g.addColorStop(0, 'rgba(0,0,0,0.95)');
-  g.addColorStop(0.35, 'rgba(0,0,0,0.62)');
-  g.addColorStop(0.66, 'rgba(0,0,0,0.22)');
+  // 渐变要**陡**：中心一大块保持接近不透明，边缘才快速衰减。
+  // 平缓的渐变在放大后会整块摊薄 —— 实测脚下只比背景暗 4 级，等于没有。
+  g.addColorStop(0, 'rgba(0,0,0,1)');
+  g.addColorStop(0.42, 'rgba(0,0,0,0.92)');
+  g.addColorStop(0.72, 'rgba(0,0,0,0.45)');
+  g.addColorStop(0.9, 'rgba(0,0,0,0.12)');
   g.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, size, size);
@@ -482,12 +485,20 @@ const frameObject = (
   // 阴影相机只有真的渲染阴影贴图时才需要
   if (props.enableShadowMap) fitShadowCamera(box);
 
-  // 接触阴影贴在脚底，尺寸按角色**实际宽度**给（不是固定圆），
-  // 否则瘦角色脚下会拖出一大团、胖角色又盖不住。
+  // 接触阴影贴在脚底。
+  //
+  // 尺寸**不能用包围盒宽度直接乘系数**：MMD 模型里常有延伸到远处的辅助网格，
+  // 实测这个模型 `fittedSize.x` 被撑到 8 个单位，阴影平面变成 11×13 ——
+  // 一块巨大的椭圆铺在脚下，渐变完全摊薄，看上去就是"没有阴影"。
+  // 身高是稳定的（≈1.7），用它推尺寸，再用宽度做上限约束。
   if (groundShadow) {
     groundShadow.position.y = box.min.y + 0.002;
-    const shadowW = Math.max(fittedSize.x, 0.4) * 1.35;
-    const shadowD = Math.max(fittedSize.z, 0.3) * 1.7;
+    const heightRef = Math.max(fittedSize.y, 0.5);
+    const widthCap = heightRef * 0.9;
+    // 相机几乎是平视脚下的，平面被透视压得很扁 —— 尺寸给小了根本看不见。
+    // 宽度取「实际宽度」和「身高 0.9 倍」的较小值，再放大 1.6 倍补偿透视压缩。
+    const shadowW = Math.min(Math.max(fittedSize.x, 0.35), widthCap) * 1.6;
+    const shadowD = heightRef * 0.72;
     // 平面旋转 -90° 后：局部 x → 世界 x，局部 y → 世界 z
     groundShadow.scale.set(shadowW, shadowD, 1);
   }
