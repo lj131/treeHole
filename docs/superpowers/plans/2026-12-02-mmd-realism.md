@@ -348,3 +348,49 @@ sad → 困る 0.9 + 口角下げ 0.36。
 - 用脚本按锚点截断 `mmdAvatarAnimation.ts` 时把锚点**后面**的
   `breathProfile()` 一起删了，单测报 `breathProfile is not a function`。
   批量替换文件尾部前必须确认锚点之后还有没有代码。
+
+---
+
+## 十二、第七轮：头发/裙摆的惯性响应（2026-12-04）
+
+### 问题：纯正弦只在人物静止时像样
+
+上一轮把摆动参数按模型几何校准了，但它仍然是 `sin(t)`：人物转头、VMD 动头时，
+头发完全不受影响。真人的头发会慢半拍甩过去、停下再回弹 —— 少了这一层，
+动作一大就露出"程序化"。
+
+### 做法
+
+在 `mmdSway.ts` 里加一层纯函数：
+
+- `shortestAngleDelta(from, to)`：把角差归一到 (-π, π]，绕圈不会突然跳一整圈。
+- `stepSwayInertia(state, deltaYaw, delta)`：头部横摆角速度 → 目标滞后角
+  （方向相反），再用**临界阻尼弹簧的解析解**积分：
+  `x(t) = (x0 + (v0 + ωx0)t)·e^(-ωt)`。
+  显式欧拉在 `ω·dt` 较大（掉帧）时一大步和两小步对不上；解析解对
+  "一步内目标不变"是精确的，真正帧率无关。滞后角夹在 ±0.07 rad。
+- `swayInertiaOffset(state, depth, maxDepth)`：沿链 `t^1.2` 放大 ——
+  根部跟着头走，越靠发梢滞后越明显。
+- `swayInertiaAxes(calibration)`：取摆动轴的"另一半"（竖直链 Z 左右甩、
+  横向链 X），避免和前后摆动挤在同一根轴上。
+
+`MmdAvatar` 每帧在 `applySecondaryMotion()` 里读头部骨骼**世界四元数**，
+取前向量的 yaw 与上一帧求差，驱动惯性；模型加载/卸载时重置状态。
+`getAnimationState()` 增加 `swayInertia` 供真浏览器验收。
+
+### 验收
+
+- `mmdSway.spec.ts` 27 条（新增 11 条惯性）：转头方向相反、上限、
+  停下自然回正、帧率无关（解析解后严格一致）、dt 异常不 NaN、沿链单调放大、轴分配。
+- 前端全量 **370** 条绿；`type-check` / `lint:ci` / `build` 全绿；
+  CI 条件 E2E 3 passed / 9 skipped。
+- headless（不弹窗）真浏览器：静止峰值 0 → 触发 `gaze-away` 转头峰值
+  **-0.0368 rad**（与转头方向相反）→ 1.2 秒后回正到 0.0038（< 峰值 50%），
+  无 pageerror。截图 `D:/mmmy/3d-verify/sway-inertia.png`。
+
+### 踩坑
+
+- 显式欧拉做弹簧积分时，`ω=9`、`dt=0.04` 已明显偏离，一大步 / 两小步差 35%。
+  要"帧率无关"就得用解析解，别只靠调小步长。
+- headless 验收依赖后端（模型资源 8000 端口）；这次后端没在跑，
+  `waitForFunction` 超时 30 秒。先 `curl /health` 确认再跑。

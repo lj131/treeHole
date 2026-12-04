@@ -2,9 +2,15 @@ import { describe, expect, it } from 'vitest'
 import {
   calibrateSwayChain,
   calibrateSwayChains,
+  createSwayInertiaState,
+  DEFAULT_SWAY_INERTIA,
   isSwayChain,
   parseMmdBoneChainFull,
+  shortestAngleDelta,
+  stepSwayInertia,
   swayAngle,
+  swayInertiaAxes,
+  swayInertiaOffset,
   swayRotation,
   swayOptionsForChain,
 } from '../mmdSway'
@@ -181,5 +187,93 @@ describe('旧接口保留', () => {
   it('swayOptionsForChain 仍返回稳定参数', () => {
     expect(swayOptionsForChain('髮')).toEqual(swayOptionsForChain('髮'))
     expect(swayOptionsForChain('裙').amplitude).toBeGreaterThan(0)
+  })
+})
+
+describe('shortestAngleDelta', () => {
+  it('普通差值直接返回', () => {
+    expect(shortestAngleDelta(0.1, 0.3)).toBeCloseTo(0.2)
+    expect(shortestAngleDelta(0.3, 0.1)).toBeCloseTo(-0.2)
+  })
+
+  it('跨 ±π 走最短路径，不会突然跳一整圈', () => {
+    expect(shortestAngleDelta(3.0, -3.0)).toBeCloseTo(0.2832, 3)
+    expect(shortestAngleDelta(-3.0, 3.0)).toBeCloseTo(-0.2832, 3)
+  })
+
+  it('非法输入返回 0', () => {
+    expect(shortestAngleDelta(Number.NaN, 1)).toBe(0)
+    expect(shortestAngleDelta(1, Number.POSITIVE_INFINITY)).toBe(0)
+  })
+})
+
+describe('stepSwayInertia — 转头时头发滞后', () => {
+  it('头向左转（正角速度）时头发向反方向滞后', () => {
+    const state = stepSwayInertia(createSwayInertiaState(), 0.02, 1 / 60)
+    expect(state.value).toBeLessThan(0)
+  })
+
+  it('滞后角有上限，VMD 大动作也甩不飞', () => {
+    let state = createSwayInertiaState()
+    for (let i = 0; i < 200; i++) state = stepSwayInertia(state, 0.5, 1 / 60)
+    expect(Math.abs(state.value)).toBeLessThanOrEqual(DEFAULT_SWAY_INERTIA.maxLag + 1e-9)
+  })
+
+  it('头停下后自然回正（不会瞬间归零）', () => {
+    let state = createSwayInertiaState()
+    for (let i = 0; i < 30; i++) state = stepSwayInertia(state, 0.02, 1 / 60)
+    const peak = Math.abs(state.value)
+    expect(peak).toBeGreaterThan(0.01)
+    // 静止 0.5 秒后仍在回正路上，但已明显变小
+    for (let i = 0; i < 30; i++) state = stepSwayInertia(state, 0, 1 / 60)
+    expect(Math.abs(state.value)).toBeLessThan(peak * 0.5)
+    // 再 1.5 秒基本归零
+    for (let i = 0; i < 90; i++) state = stepSwayInertia(state, 0, 1 / 60)
+    expect(Math.abs(state.value)).toBeLessThan(0.002)
+  })
+
+  it('与帧率基本无关（一大步 ≈ 两小步，容差 25%）', () => {
+    const one = stepSwayInertia(createSwayInertiaState(), 0.02, 0.04).value
+    let two = stepSwayInertia(createSwayInertiaState(), 0.01, 0.02)
+    two = stepSwayInertia(two, 0.01, 0.02)
+    expect(Math.abs(one - two.value)).toBeLessThan(Math.abs(one) * 0.25)
+  })
+
+  it('dt 为 0 / 负数 / 极大都不产生 NaN', () => {
+    for (const dt of [0, -1, 100]) {
+      const s = stepSwayInertia(createSwayInertiaState(), 0.02, dt)
+      expect(Number.isFinite(s.value)).toBe(true)
+      expect(Number.isFinite(s.velocity)).toBe(true)
+    }
+  })
+})
+
+describe('swayInertiaOffset — 沿链向末梢放大', () => {
+  it('根部不动，末梢等于滞后角', () => {
+    const state = { value: 0.05, velocity: 0 }
+    expect(swayInertiaOffset(state, 0, 9)).toBe(0)
+    expect(swayInertiaOffset(state, 9, 9)).toBeCloseTo(0.05)
+  })
+
+  it('沿链单调递增', () => {
+    const state = { value: 0.05, velocity: 0 }
+    let prev = -1
+    for (let d = 0; d <= 9; d++) {
+      const v = swayInertiaOffset(state, d, 9)
+      expect(v).toBeGreaterThanOrEqual(prev)
+      prev = v
+    }
+  })
+})
+
+describe('swayInertiaAxes', () => {
+  it('竖直链用 Z 左右甩，横向链用 X', () => {
+    const vertical = calibrateSwayChain(strand('髮', 1, 10, 8), { strandCount: 1, strandIndex: 0 })
+    const horizontal = calibrateSwayChain(
+      strand('袖', 0, 4, 1, { x: 1, y: 0, z: 0 }),
+      { strandCount: 1, strandIndex: 0 },
+    )
+    expect(swayInertiaAxes(vertical).z).toBeGreaterThan(swayInertiaAxes(vertical).x)
+    expect(swayInertiaAxes(horizontal).x).toBeGreaterThan(swayInertiaAxes(horizontal).z)
   })
 })

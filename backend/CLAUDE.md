@@ -506,7 +506,7 @@ Character definitions in `data/characters/{id}.json` are static (read-only after
 - **列表摘要**：`get_all_characters()` 返回精简的 `model3d: {url, format, enabled}`（未绑定为 `null`），前端用它在角色卡上显示 3D 标识。
 - **前端字段语义**：`scale` 在前端被解释为「取景远近」（`cameraPadding / scale`），因为 `ThreeScene.frameObject()` 会自动把模型框满画面，直接改 `mesh.scale` 会被自动取景抵消。
 - **口型是纯前端事**：后端只负责把 PMX/贴图/VMD 按相对路径托管好；五元音到 morph 的映射在 `front/src/utils/mmdLipSync.ts`，按模型实际 morph 名解析（神里绫华用假名 `あ/い/う/え/お`）。后端不需要也不应该存表情别名表。
-- 同理，头发/裙摆摆动参数由前端 `front/src/utils/mmdSway.ts` 从骨骼世界坐标现场校准；后端不缓存物理参数，改上传包后自动重算。
+- 同理，头发/裙摆的摆动参数与惯性响应都由前端 `front/src/utils/mmdSway.ts` 从骨骼世界坐标现场校准/积分；后端不缓存任何物理参数，改上传包后自动重算。
 
 ### World Files
 

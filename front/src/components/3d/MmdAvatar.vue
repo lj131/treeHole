@@ -94,11 +94,17 @@ import {
 } from '@/utils/mmdLipSync'
 import {
   calibrateSwayChains,
+  createSwayInertiaState,
   isSwayChain,
   parseMmdBoneChainFull,
+  shortestAngleDelta,
+  stepSwayInertia,
+  swayInertiaAxes,
+  swayInertiaOffset,
   swayRotation,
   type MmdChainSample,
   type MmdSwayCalibration,
+  type SwayInertiaState,
 } from '@/utils/mmdSway'
 import { lipSyncEngine } from './LipSyncEngine'
 
@@ -278,6 +284,16 @@ interface SwayChainEntry {
   calibration: MmdSwayCalibration
 }
 const swayChains = new Map<string, SwayChainEntry>()
+
+/**
+ * 头部转动 → 头发/裙摆滞后。头部世界朝向每帧算一次横摆角速度，
+ * 弹簧-阻尼积分成滞后角，沿链向末梢放大。
+ */
+let swayInertia: SwayInertiaState = createSwayInertiaState()
+let headYawPrev: number | null = null
+/** 每帧复用，避免在渲染循环里分配对象。 */
+const _headQuat = new THREE.Quaternion()
+const _headForward = new THREE.Vector3()
 
 function indexBones(root: THREE.Object3D): void {
   bones.clear()
@@ -695,6 +711,8 @@ async function loadModel(url: string): Promise<void> {
     lipFrame = { intensity: 0, brightness: null }
     viseme = 'neutral'
     visemeWeightState = zeroLipVisemeWeights()
+    swayInertia = createSwayInertiaState()
+    headYawPrev = null
     Object.assign(idlePoseTarget, NEUTRAL_MMD_POSE)
     Object.assign(idlePoseCurrent, NEUTRAL_MMD_POSE)
     idleTimer = 2.5 + Math.random() * 3
@@ -932,7 +950,7 @@ function applyAnimations(delta: number): void {
   // 头发/裙摆/丝带：程序化摆动。
   // 有 VMD 时降到 0.35 —— 动作本身可能已经在动这些骨骼，叠太多会抖；
   // 无 VMD 时满权重，否则头发像块板子。
-  applySecondaryMotion(activeAction ? 0.35 : 1)
+  applySecondaryMotion(activeAction ? 0.35 : 1, delta)
 }
 
 /**
@@ -943,15 +961,35 @@ function applyAnimations(delta: number): void {
  * 相位、根梢方向定摆轴。根部几乎不动、末梢最大，人物从"站桩的模型"
  * 变成"有惯性的活人"。
  */
-function applySecondaryMotion(weight: number): void {
+function applySecondaryMotion(weight: number, delta: number): void {
   if (weight <= 0.001 || swayChains.size === 0) return
+
+  // 头部世界朝向的横摆角速度 → 惯性滞后。放在这里是因为头/颈的偏移
+  // 已经在 applyAnimations 里加过了；再取世界四元数才是这一帧的真实朝向。
+  const headBone = getBone(['頭', 'head'])
+  if (headBone) {
+    headBone.updateWorldMatrix(true, false)
+    headBone.getWorldQuaternion(_headQuat)
+    _headForward.set(0, 0, 1).applyQuaternion(_headQuat)
+    const yaw = Math.atan2(_headForward.x, _headForward.z)
+    if (headYawPrev !== null) {
+      swayInertia = stepSwayInertia(swayInertia, shortestAngleDelta(headYawPrev, yaw), delta)
+    }
+    headYawPrev = yaw
+  }
 
   for (const entry of swayChains.values()) {
     const { bones, depths, calibration } = entry
+    const inertiaAxes = swayInertiaAxes(calibration)
     for (let i = 0; i < bones.length; i++) {
       const bone = bones[i]!
+      const depth = depths[i] ?? 0
       // 摆动轴由链的根→梢方向定：竖直链前后摆，横向链上下摆，避免绕自身轴拧。
-      const { x, z } = swayRotation(calibration, depths[i] ?? 0, clockElapsed, weight)
+      const sway = swayRotation(calibration, depth, clockElapsed, weight)
+      // 惯性走"另一半"轴：转头时头发左右甩，和呼吸式摆动叠加。
+      const inertia = swayInertiaOffset(swayInertia, depth, calibration.maxDepth) * weight
+      const x = sway.x + inertia * inertiaAxes.x
+      const z = sway.z + inertia * inertiaAxes.z
       if (Math.abs(x) < 1e-4 && Math.abs(z) < 1e-4) continue
       bone.rotation.x += x
       bone.rotation.z += z
@@ -1074,6 +1112,8 @@ defineExpose({
     idleWeight: activeAction ? IDLE_WEIGHT_WITH_MOTION : 1,
     viseme,
     cue: activeCue?.kind ?? null,
+    /** 头部转动带出的头发滞后角，供真浏览器验收 */
+    swayInertia: Number(swayInertia.value.toFixed(5)),
   }),
   updateGazePosition: (x: number, y: number) => {
     gazeX = Math.max(-1, Math.min(1, (x - 0.5) * 2))

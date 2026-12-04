@@ -308,6 +308,97 @@ export function swayRotation(
 }
 
 // ============================================================
+// 惯性：头部转动 → 头发/裙摆滞后
+//
+// 纯正弦摆动只在"人物静止"时像样。真人转头时头发会慢半拍甩过去，
+// 停下来还会回弹一下 —— 这一层不加上，动作一大就露出"程序化"。
+// ============================================================
+
+/** 角度差归一化到 (-π, π]，避免绕圈时突然从 +π 跳到 -π。 */
+export function shortestAngleDelta(from: number, to: number): number {
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return 0
+  const twoPi = Math.PI * 2
+  let delta = (to - from) % twoPi
+  if (delta > Math.PI) delta -= twoPi
+  if (delta <= -Math.PI) delta += twoPi
+  return delta
+}
+
+export interface SwayInertiaState {
+  /** 当前滞后角（弧度），正负表示方向 */
+  value: number
+  /** 角速度，弹簧-阻尼积分用 */
+  velocity: number
+}
+
+export interface SwayInertiaOptions {
+  /** 头部角速度 → 目标滞后角的换算系数 */
+  gain: number
+  /** 滞后角上限，防止 VMD 大动作把头发甩飞 */
+  maxLag: number
+  /** 弹簧固有频率；越大回正越快 */
+  omega: number
+}
+
+export const DEFAULT_SWAY_INERTIA: SwayInertiaOptions = {
+  gain: 0.05,
+  maxLag: 0.07,
+  omega: 9,
+}
+
+export function createSwayInertiaState(): SwayInertiaState {
+  return { value: 0, velocity: 0 }
+}
+
+/**
+ * 用临界阻尼弹簧把「头部角速度」变成「滞后角」。
+ *
+ * 为什么不是直接 `value = -rate * gain`：头部停下的那一帧会"啪"地归零，
+ * 像弹簧断掉。弹簧-阻尼会自然回正，还会有一点过冲 —— 这正是头发该有的手感。
+ */
+export function stepSwayInertia(
+  state: SwayInertiaState,
+  deltaYaw: number,
+  delta: number,
+  options: SwayInertiaOptions = DEFAULT_SWAY_INERTIA,
+): SwayInertiaState {
+  const dt = clamp(delta, 1 / 240, 1 / 15)
+  const yawRate = Number.isFinite(deltaYaw) ? deltaYaw / dt : 0
+  const target = clamp(-yawRate * options.gain, -options.maxLag, options.maxLag)
+  const omega = Math.max(1, options.omega)
+
+  // 临界阻尼弹簧的**解析解**：x(t) = (x0 + (v0 + ωx0)t)·e^(-ωt)。
+  // 显式欧拉在 ω·dt 较大时（掉帧）会偏离，一大步和两小步结果对不上；
+  // 解析解对"这一步内目标不变"是精确的，帧率无关。
+  const x0 = state.value - target
+  const v0 = state.velocity
+  const b = v0 + omega * x0
+  const decay = Math.exp(-omega * dt)
+  const x = (x0 + b * dt) * decay
+  const velocity = (b - omega * (x0 + b * dt)) * decay
+  const value = clamp(target + x, -options.maxLag, options.maxLag)
+  return {
+    value,
+    velocity: clamp(velocity, -options.maxLag * omega * 4, options.maxLag * omega * 4),
+  }
+}
+
+/** 惯性沿链向末梢放大：根部跟着头走，越靠发梢滞后越明显。 */
+export function swayInertiaOffset(
+  state: SwayInertiaState,
+  depth: number,
+  maxDepth: number,
+): number {
+  const t = maxDepth > 0 ? clamp(depth / maxDepth, 0, 1) : 0
+  return state.value * Math.pow(t, 1.2)
+}
+
+/** 惯性摆轴取摆动轴的"另一半"：竖直链用 Z 左右甩，横向链用 X。 */
+export function swayInertiaAxes(calibration: MmdSwayCalibration): { x: number; z: number } {
+  return { x: calibration.axis.z, z: calibration.axis.x }
+}
+
+// ============================================================
 // 旧接口保留：外部仍可能引用按链名 hash 的简易参数。
 // 新代码不要再用它 —— 它不知道模型的真实几何。
 // ============================================================
