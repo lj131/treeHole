@@ -430,3 +430,56 @@ sad → 困る 0.9 + 口角下げ 0.36。
   最终收敛 1.00、速度回落到 0；`左目/右目` 骨骼 rotation.y = **0.12**
   （= gaze.x × 0.12，眼球真的转了）；回中后 0.0041；无 pageerror。
   截图 `D:/mmmy/3d-verify/gaze-right.png`。
+
+---
+
+## 十四、第九轮：VMD 过渡与循环质量（2026-12-04）
+
+### 两个真问题
+
+1. **快速切动作会把刚激活的动作停掉**：旧实现 `fadeOutAndStop()` 用
+   `window.setTimeout` 在 0.35s 后 `stop()` 旧 action。A→B→A 时，A 的旧定时器
+   仍会触发，把重新激活的 A 停掉 —— 角色直接冻住。后台标签页定时器被节流，
+   问题更明显。
+2. **循环尾部没有处理**：MMD 的 idle 常把末帧做成首帧副本，`LoopRepeat`
+   会在接缝处"顿一下"；也有作者首尾姿态不同，循环会跳。
+
+### 做法
+
+- `mmdAvatarAnimation.ts` 新增帧驱动过渡：
+  - `advanceMotionTransition()` 按 `delta / duration` 推进；
+  - `motionTransitionWeights()` 用 smoothstep（incoming + outgoing 恒为 1）；
+  - `MmdAvatar` 每帧在 `mixer.update()` **之前**写权重，过渡结束才 stop 旧动作。
+    不再有任何定时器，快速切换时把更早的旧动作直接停掉。
+- 新增 `measureLoopSeam(tracks, duration)`（纯函数）：
+  - 首尾四元数夹角 / 非四元数差值；
+  - `trimTo` 找"末尾连续等于首帧的后缀"，裁到**后缀起点**。
+    区分两种末帧回首帧：`0→0.5→1→0.5→0`（运动持续到结尾，不能裁）与
+    `0→0.5→0→0→0`（后段是停顿，裁到停顿起点）；
+  - 任一轨道末帧仍在动（循环本来就会跳）就放弃裁剪。
+- 加载 clip 时量一次接缝，`trimTo` 非空就把 `clip.duration` 设过去（不动关键帧）。
+- **A-pose 修正改成按骨骼判断**：记录每份 VMD 实际动画到的骨骼，只有 VMD
+  没动的手臂才压成 A-pose。之前"有动作就整条手臂交给动作"，一个只动
+  `センター` 的 VMD 会让角色一直平举成 T-pose（验收截图直接抓到了）。
+- `getAnimationState()` 增加 `motionTransition`（progress/active/previous）
+  与 `motionLoop`（angle/delta/trimmedTo）供验收。
+
+### 验收
+
+- 单测：过渡权重 3 条 + 接缝 5 条；前端全量 **392** 条绿；
+  `type-check` / `lint:ci` / `build` 全绿；CI 条件 E2E 3 passed / 9 skipped。
+- 合成 3 个 VMD（15 字节骨骼名、末尾带 morph/camera 计数）做 headless 验收：
+  - 无缝正弦：`angle 0`、不裁剪；
+  - 线性 0→1.5 rad：`angle 1.5`、不裁剪（会跳，但裁剪救不了）；
+  - 尾部停顿：`trimmedTo 2.0s`（停顿起点，不是最后不同值）；
+  - 快速 A→B→A：过渡中 `progress 0.295`、`active 0.21 + previous 0.79 = 1.0`；
+    稳定后 `hasMotion true`、`progress 1`，`センター` 0.35 秒内转了
+    **0.10 rad**（没被误停）。
+  截图 `D:/mmmy/3d-verify/motion-loop.png`（手臂已是 A-pose）。
+
+### 踩坑
+
+- VMD 的骨骼名字段是 **15 字节**，不是 20（模型名才是 20）。写成 20 会让整个
+  文件错位，解析报 `Offset is outside the bounds of the DataView`。
+- VMD 末尾还有 `morphCount` / `cameraCount` 两个 uint32，缺了同样越界。
+- 解析器按 `骨骼名.quaternion` 命名 track；判断"是否动画到某骨骼"要取第一个点之前的部分。

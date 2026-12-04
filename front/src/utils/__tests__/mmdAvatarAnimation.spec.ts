@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   ACCENT_MORPH_NAMES,
   advanceMmdIdlePose,
+  advanceMotionTransition,
+  createMotionTransition,
+  measureLoopSeam,
+  motionTransitionWeights,
   expressionAccents,
   blendMmdExpressions,
   breathProfile,
@@ -361,5 +365,88 @@ describe('breathProfile — 呼吸随情绪变化', () => {
 
   it('缺省走中性', () => {
     expect(breathProfile()).toEqual(breathProfile('neutral'))
+  })
+})
+
+describe('VMD 过渡权重', () => {
+  it('进度按 delta 推进，到 1 后不再变', () => {
+    let t = createMotionTransition(0.35)
+    expect(t.progress).toBe(1)
+    t = { ...t, progress: 0 }
+    t = advanceMotionTransition(t, 0.175)
+    expect(t.progress).toBeCloseTo(0.5)
+    t = advanceMotionTransition(t, 10)
+    expect(t.progress).toBe(1)
+    expect(advanceMotionTransition(t, 10)).toBe(t)
+  })
+
+  it('非法 delta 不推进', () => {
+    const t = advanceMotionTransition({ progress: 0, duration: 0.35 }, Number.NaN)
+    expect(t.progress).toBe(0)
+  })
+
+  it('smoothstep：两端慢中间快，两权重恒和为 1', () => {
+    expect(motionTransitionWeights(0)).toEqual({ incoming: 0, outgoing: 1 })
+    expect(motionTransitionWeights(1)).toEqual({ incoming: 1, outgoing: 0 })
+    expect(motionTransitionWeights(0.5).incoming).toBeCloseTo(0.5)
+    expect(motionTransitionWeights(0.25).incoming).toBeCloseTo(0.15625)
+    for (const p of [0, 0.1, 0.3, 0.5, 0.8, 1]) {
+      const w = motionTransitionWeights(p)
+      expect(w.incoming + w.outgoing).toBeCloseTo(1)
+    }
+  })
+})
+
+describe('measureLoopSeam — 循环接缝', () => {
+  const quatTrack = (angles: readonly number[]) => ({
+    name: 'bone.quaternion',
+    times: angles.map((_, i) => i / 30),
+    values: angles.flatMap((a) => [0, Math.sin(a / 2), 0, Math.cos(a / 2)]),
+  })
+
+  it('首尾相同：接缝角约 0，不裁剪', () => {
+    const report = measureLoopSeam([quatTrack([0, 0.5, 1.0, 0.5, 0])], 4 / 30)
+    expect(report.angle).toBeLessThan(0.01)
+    expect(report.trimTo).toBeNull()
+  })
+
+  it('首尾不同：接缝角等于真实差值', () => {
+    const report = measureLoopSeam([quatTrack([0, 0.5, 1.0])], 2 / 30)
+    expect(report.angle).toBeCloseTo(1.0, 3)
+    expect(report.trimTo).toBeNull()
+  })
+
+  it('尾部重复首帧：裁到停顿起点（不是最后一个不同值）', () => {
+    // 0 → 0.5 → 0 → 0 → 0：从第 3 帧（索引 2）开始就是停顿
+    const report = measureLoopSeam([quatTrack([0, 0.5, 0, 0, 0])], 4 / 30)
+    expect(report.trimTo).toBeCloseTo(2 / 30, 6)
+  })
+
+  it('末帧才回到首帧：运动持续到结尾，不裁剪', () => {
+    const report = measureLoopSeam([quatTrack([0, 0.5, 1, 0.5, 0])], 4 / 30)
+    expect(report.trimTo).toBeNull()
+  })
+
+  it('任一轨道末帧仍在动：放弃裁剪（循环本来就会跳）', () => {
+    const report = measureLoopSeam([
+      quatTrack([0, 0.5, 0, 0, 0]),
+      { name: 'other', times: [0, 4 / 30], values: [0, 0, 0, 0.4, 0, 0] },
+    ], 4 / 30)
+    expect(report.trimTo).toBeNull()
+  })
+
+  it('向量轨道用欧氏距离', () => {
+    const report = measureLoopSeam([{
+      name: 'morph',
+      times: [0, 0.5],
+      values: [0, 0, 0, 0.3, 0.4, 0],
+    }], 0.5)
+    expect(report.delta).toBeCloseTo(0.5)
+  })
+
+  it('空轨道 / 单帧不崩', () => {
+    expect(measureLoopSeam([], 1)).toEqual({ angle: 0, delta: 0, trimTo: null })
+    const one = measureLoopSeam([{ name: 'x', times: [0], values: [0, 0, 0, 1] }], 0)
+    expect(one.trimTo).toBeNull()
   })
 })

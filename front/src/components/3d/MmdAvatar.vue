@@ -55,28 +55,32 @@ import type { AvatarCueKind } from '@/utils/avatarCue'
 import type { MmdAssets } from '@/types/api'
 import {
   advanceMmdIdlePose,
+  advanceMotionTransition,
   ACCENT_MORPH_NAMES,
   blendMmdExpressions,
   breathProfile,
   blinkEnvelope,
   clamp01,
+  createMotionTransition,
+  measureLoopSeam,
+  motionTransitionWeights,
   EXPRESSION_MORPHS,
   expressionAccents,
   IDLE_WEIGHT_WITH_MOTION,
-  MOTION_FADE_SECONDS,
   NEUTRAL_MMD_POSE,
   nextBlinkDelay,
   normalizeMorphName,
   pickMmdIdlePose,
   smoothTowards,
-  switchMmdMotion,
   BLINK_LEFT_MORPHS,
   BLINK_MORPHS,
   BLINK_RIGHT_MORPHS,
   zeroExpressionWeights,
   type ExpressionWeights,
+  type LoopSeamReport,
   type MmdExpression,
   type MmdIdlePose,
+  type MotionTransition,
 } from '@/utils/mmdAvatarAnimation'
 import {
   ALL_MOUTH_MORPH_NAMES,
@@ -206,11 +210,20 @@ let currentModelUrl = ''
 let mixer: THREE.AnimationMixer | null = null
 /** 当前实际在淡入/播放的动作；和 activeMotionUrl 一起构成完整的动作状态。 */
 let activeAction: THREE.AnimationAction | null = null
+/** 正在淡出的上一个动作；过渡结束后 stop 并置空（帧驱动，不用定时器）。 */
+let previousAction: THREE.AnimationAction | null = null
 let activeMotionUrl = ''
+/** 帧驱动的过渡进度；progress=1 表示没有过渡在进行。 */
+let motionTransition: MotionTransition = createMotionTransition()
 /** 同一个 clip / action 按 URL 缓存，切动作时不用重新下载 VMD。 */
 const motionClips = new Map<string, THREE.AnimationClip>()
 const motionActions = new Map<string, THREE.AnimationAction>()
-const pendingMotionStops = new Set<number>()
+/** 每个 VMD 的循环接缝报告（加载时算一次，供验收/排查）。 */
+const motionSeams = new Map<string, LoopSeamReport>()
+/** 每个 VMD 实际动画到的骨骼名（归一化），用于"没动的骨骼保留 A-pose"。 */
+const motionBones = new Map<string, Set<string>>()
+/** 淡出中的上一个动作 URL；过渡期判断骨骼是否被动画时要一起看。 */
+let previousMotionUrl = ''
 /** 切模型 / 卸载期间回来的旧 VMD 直接丢弃，避免往新模型上套旧骨骼动画。 */
 let motionLoadToken = 0
 let clockElapsed = 0
@@ -459,14 +472,17 @@ function reframe(): void {
 }
 
 function disposeModel(): void {
-  for (const timer of pendingMotionStops) window.clearTimeout(timer)
-  pendingMotionStops.clear()
   mixer?.stopAllAction()
   mixer = null
   activeAction = null
+  previousAction = null
+  motionTransition = createMotionTransition()
   activeMotionUrl = ''
   motionClips.clear()
   motionActions.clear()
+  motionSeams.clear()
+  motionBones.clear()
+  previousMotionUrl = ''
   motionLoadToken += 1
   if (!currentRoot || !scene) return
   scene.remove(currentRoot)
@@ -567,32 +583,70 @@ function onSceneReady(readyScene: THREE.Scene): void {
   if (props.modelUrl) void loadModel(props.modelUrl)
 }
 
-/** 淡出后延时 stop；直接 stop 会把还没淡完的动作掐掉，看到的就是硬切。 */
-function fadeOutAndStop(action: THREE.AnimationAction | null): void {
-  if (!action) return
-  const previous = switchMmdMotion(action, null, MOTION_FADE_SECONDS)
-  if (!previous) return
-  const timer = window.setTimeout(() => {
-    previous.stop()
-    pendingMotionStops.delete(timer)
-  }, MOTION_FADE_SECONDS * 1000 + 60)
-  pendingMotionStops.add(timer)
+/**
+ * 开始一次过渡：旧动作保留在 previousAction 里淡出，新动作从 0 淡入。
+ *
+ * **不能用 setTimeout 停旧动作**：快速 A→B→A 时，旧定时器会把刚重新
+ * 激活的 A 停掉，角色直接冻住。这里改成帧驱动，切换时旧定时器自然不存在；
+ * 如果上一次淡出还没结束就再次切换，直接把更早的旧动作停掉。
+ */
+function beginMotionTransition(next: THREE.AnimationAction | null): void {
+  if (next === activeAction) return
+  if (previousAction && previousAction !== activeAction) {
+    previousAction.stop()
+    previousAction.setEffectiveWeight(0)
+  }
+  previousAction = activeAction
+  previousMotionUrl = activeMotionUrl
+  activeAction = next
+  motionTransition = { ...motionTransition, progress: 0 }
+  if (next) {
+    next.reset()
+    next.play()
+    next.setLoop(THREE.LoopRepeat, Infinity)
+    next.setEffectiveWeight(0)
+  }
+  if (previousAction) previousAction.setEffectiveWeight(1)
+}
+
+/** 每帧推进过渡权重；progress 到 1 后停掉旧动作。 */
+function advanceMotionFade(delta: number): void {
+  if (motionTransition.progress >= 1) return
+  motionTransition = advanceMotionTransition(motionTransition, delta)
+  const { incoming, outgoing } = motionTransitionWeights(motionTransition.progress)
+  activeAction?.setEffectiveWeight(incoming)
+  previousAction?.setEffectiveWeight(outgoing)
+  if (motionTransition.progress >= 1) {
+    previousAction?.stop()
+    previousAction = null
+    previousMotionUrl = ''
+    activeAction?.setEffectiveWeight(1)
+  }
+}
+
+/**
+ * 当前（或正在淡出的）VMD 是否动画到这些骨骼之一。
+ * 名字要归一化：VMD 轨道名是 `骨骼名.quaternion`，模型骨骼名可能大小写/空格不同。
+ */
+function motionAnimates(boneNames: readonly string[]): boolean {
+  const check = (url: string): boolean => {
+    const set = url ? motionBones.get(url) : undefined
+    if (!set) return false
+    return boneNames.some((name) => set.has(normalizeMorphName(name)))
+  }
+  return check(activeMotionUrl) || check(previousMotionUrl)
 }
 
 function activateMotion(url: string, action: THREE.AnimationAction): void {
   if (activeMotionUrl === url && activeAction === action) return
-  fadeOutAndStop(activeAction)
-  switchMmdMotion(null, action, MOTION_FADE_SECONDS)
-  action.setLoop(THREE.LoopRepeat, Infinity)
-  activeAction = action
+  beginMotionTransition(action)
   activeMotionUrl = url
 }
 
 /** 停止当前 VMD，回到程序化 idle；配置里 active_motion 清空时走这里。 */
 function stopMotion(): void {
   if (!activeAction && !activeMotionUrl) return
-  fadeOutAndStop(activeAction)
-  activeAction = null
+  beginMotionTransition(null)
   activeMotionUrl = ''
 }
 
@@ -619,6 +673,19 @@ async function loadMotion(root: THREE.Group, url: string): Promise<void> {
       })
       // 切模型 / 卸载期间回来的旧 clip 不能套到新骨骼上。
       if (!clip || token !== motionLoadToken || currentRoot !== root) return
+      // 循环接缝：MMD 的 idle 常把末帧做成首帧副本，循环时会"顿一下"。
+      // 量一次并把尾部纯停顿裁掉（只改 duration，不动关键帧）。
+      const seam = measureLoopSeam(clip.tracks, clip.duration)
+      if (seam.trimTo !== null) clip.duration = seam.trimTo
+      motionSeams.set(url, seam)
+      // 记下这份 VMD 实际动了哪些骨骼：没动的（常见是手臂）继续用 A-pose 修正，
+      // 否则一个只动 `センター` 的动作会让角色一直平举成 T-pose。
+      const animated = new Set<string>()
+      for (const track of clip.tracks) {
+        const dot = track.name.indexOf('.')
+        animated.add(normalizeMorphName(dot >= 0 ? track.name.slice(0, dot) : track.name))
+      }
+      motionBones.set(url, animated)
       motionClips.set(url, clip)
     }
     if (!mixer) mixer = new THREE.AnimationMixer(root)
@@ -887,7 +954,9 @@ function applyAnimations(delta: number): void {
     idleTimer = 3.5 + Math.random() * 5.5
   }
   Object.assign(idlePoseCurrent, advanceMmdIdlePose(idlePoseCurrent, idlePoseTarget, delta))
-  const idleWeight = activeAction ? IDLE_WEIGHT_WITH_MOTION : 1
+  // 淡出中的旧动作也算"有动作"，否则 A-pose 修正和 idle 会在过渡期突然抢权重。
+  const hasMotion = !!(activeAction || previousAction)
+  const idleWeight = hasMotion ? IDLE_WEIGHT_WITH_MOTION : 1
   const pose = idlePoseCurrent
 
   // ⑤ cue 包络：头颈 + 视线都用 sin 淡入淡出。
@@ -946,18 +1015,23 @@ function applyAnimations(delta: number): void {
   const armOpen = pose.armOpen * idleWeight
   const armBend = pose.armBend * idleWeight
   const armSwing = pose.armSwing * idleWeight
-  // 有 VMD 时手臂交给动作；没 VMD 时把 T-pose 压成自然下垂的 A-pose。
-  const armRestWeight = activeAction ? 0 : 1
+  // A-pose 修正**按骨骼判断**：VMD 没动画到的手臂才压下去。
+  // 之前"有动作就整条手臂交给动作"，一个只动 `センター` 的 VMD 会让角色
+  // 一直平举成 T-pose —— 部分骨骼的 VMD 比想象中常见。
+  const leftArmRest = motionAnimates(['左腕', 'leftarm']) ? 0 : 1
+  const rightArmRest = motionAnimates(['右腕', 'rightarm']) ? 0 : 1
+  const leftElbowRest = motionAnimates(['左ひじ', 'leftelbow']) ? 0 : 1
+  const rightElbowRest = motionAnimates(['右ひじ', 'rightelbow']) ? 0 : 1
   applyBone(getBone(['左肩', 'leftshoulder']), 0, 0, armOpen * 0.25 + breath * 0.3)
   applyBone(getBone(['右肩', 'rightshoulder']), 0, 0, -armOpen * 0.25 - breath * 0.3)
   applyBone(getBone(['左腕', 'leftarm']),
-    armSwing, 0, MMD_ARM_REST_Z.left * armRestWeight + armOpen * 0.45 + breath * 0.05)
+    armSwing, 0, MMD_ARM_REST_Z.left * leftArmRest + armOpen * 0.45 + breath * 0.05)
   applyBone(getBone(['右腕', 'rightarm']),
-    armSwing, 0, MMD_ARM_REST_Z.right * armRestWeight - armOpen * 0.45 - breath * 0.05)
+    armSwing, 0, MMD_ARM_REST_Z.right * rightArmRest - armOpen * 0.45 - breath * 0.05)
   applyBone(getBone(['左ひじ', 'leftelbow']),
-    armBend * 0.5, 0, MMD_ELBOW_REST_Z.left * armRestWeight)
+    armBend * 0.5, 0, MMD_ELBOW_REST_Z.left * leftElbowRest)
   applyBone(getBone(['右ひじ', 'rightelbow']),
-    -armBend * 0.5, 0, MMD_ELBOW_REST_Z.right * armRestWeight)
+    -armBend * 0.5, 0, MMD_ELBOW_REST_Z.right * rightElbowRest)
 
   if (props.enableGazeControl) {
     const eyeYaw = gazeState.x * 0.12 + cueGazeX
@@ -970,7 +1044,7 @@ function applyAnimations(delta: number): void {
   // 头发/裙摆/丝带：程序化摆动。
   // 有 VMD 时降到 0.35 —— 动作本身可能已经在动这些骨骼，叠太多会抖；
   // 无 VMD 时满权重，否则头发像块板子。
-  applySecondaryMotion(activeAction ? 0.35 : 1, delta)
+  applySecondaryMotion(hasMotion ? 0.35 : 1, delta)
 }
 
 /**
@@ -1022,6 +1096,8 @@ function onFrame(delta: number): void {
   if (!currentRoot) return
   clockElapsed += delta
   revertBoneOffsets()
+  // 先算好这一帧的过渡权重，再让 mixer 按新权重混合，避免慢一帧。
+  advanceMotionFade(delta)
   mixer?.update(delta)
   applyAnimations(delta)
   if (props.autoRotate) {
@@ -1142,6 +1218,22 @@ defineExpose({
       targetY: Number(gazeState.targetY.toFixed(4)),
       speed: Number(gazeState.speed.toFixed(3)),
     },
+    /** 过渡权重：incoming + outgoing 应始终 ≈ 1 */
+    motionTransition: {
+      progress: Number(motionTransition.progress.toFixed(3)),
+      active: Number((activeAction?.getEffectiveWeight() ?? 0).toFixed(3)),
+      previous: Number((previousAction?.getEffectiveWeight() ?? 0).toFixed(3)),
+    },
+    /** 当前 VMD 的循环接缝（无 VMD 时为 null） */
+    motionLoop: (() => {
+      const seam = motionSeams.get(activeMotionUrl)
+      if (!seam) return null
+      return {
+        angle: Number(seam.angle.toFixed(3)),
+        delta: Number(seam.delta.toFixed(3)),
+        trimmedTo: seam.trimTo === null ? null : Number(seam.trimTo.toFixed(3)),
+      }
+    })(),
   }),
   updateGazePosition: (x: number, y: number) => {
     // 只写目标；平滑、限速、头眼分层都在 applyAnimations 里做。

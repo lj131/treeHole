@@ -240,6 +240,14 @@ dist-electron/                 # 构建后的 Electron 代码
   `stepHeadFollow()`（0.32s）滞后跟随，眼先到头后到。眨眼：`nextBlinkDelayWithGaze()`
   按视线速度缩短间隔（最多 45%），`blinkEyePitchOffset()` 在闭眼时给眼球 +0.045 rad 上翻。
   `getAnimationState().gaze` 给 headless 验收用。
+- **VMD 过渡与循环（2026-12-04）**：`MmdAvatar` 用 `activeAction` + `previousAction`
+  + `motionTransition` 做帧驱动过渡，每帧在 `mixer.update()` **前**写权重；
+  **不要用 setTimeout 停旧动作**（A→B→A 会误停刚激活的动作）。循环接缝用
+  `measureLoopSeam()`：`trimTo` 是「末尾连续等于首帧的后缀起点」，只裁真正的
+  尾部停顿；末帧仍在动就放弃裁剪。加载 clip 时把 `trimTo` 写进 `clip.duration`。
+- **A-pose 修正按骨骼判断**：`motionBones` 记录每份 VMD 动画到的骨骼（track 名
+  取第一个 `.` 之前），`motionAnimates(['左腕'])` 为 false 才压 A-pose。
+  只动 `センター` 的 VMD 不能让角色平举成 T-pose（真机截图抓到过）。
 - **手臂基准姿态**：真实 MMD 模型多为 T-pose 导入，`MMD_ARM_REST_Z` / `MMD_ELBOW_REST_Z`
   只在无 VMD 时把双臂压成 A-pose；有 VMD 时手臂完全交给动作，别叠加基准角。
 - **表情层**：`utils/mmdAvatarAnimation.ts` 是纯计算层，`MmdAvatar.vue` 每帧先

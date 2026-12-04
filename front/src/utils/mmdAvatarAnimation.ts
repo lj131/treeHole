@@ -327,6 +327,147 @@ export function switchMmdMotion(
 }
 
 // ============================================================
+// VMD 过渡：帧驱动的平滑权重
+//
+// 旧的 `switchMmdMotion` 交给 three 的 fadeIn/fadeOut（线性），
+// 旧动作靠 `setTimeout` 停 —— 快速 A→B→A 时旧定时器会把刚激活的 A 停掉。
+// 这里改成帧驱动：进度按 delta 推进，权重用 smoothstep，调用方自己 stop。
+// ============================================================
+
+export interface MotionTransition {
+  /** 0..1，1 表示过渡完成 */
+  progress: number
+  duration: number
+}
+
+export function createMotionTransition(duration = MOTION_FADE_SECONDS): MotionTransition {
+  return { progress: 1, duration: Math.max(0.01, duration) }
+}
+
+export function advanceMotionTransition(
+  state: MotionTransition,
+  delta: number,
+): MotionTransition {
+  if (state.progress >= 1) return state
+  const step = Math.max(0, Number.isFinite(delta) ? delta : 0)
+  return {
+    progress: Math.min(1, state.progress + step / state.duration),
+    duration: state.duration,
+  }
+}
+
+/**
+ * 过渡权重：incoming 用 smoothstep（两端慢、中间快），outgoing 取补。
+ * 两者相加恒为 1，切换过程中姿态不会被"压扁"。
+ */
+export function motionTransitionWeights(progress: number): {
+  incoming: number
+  outgoing: number
+} {
+  const t = clamp01(progress)
+  const incoming = t * t * (3 - 2 * t)
+  return { incoming, outgoing: 1 - incoming }
+}
+
+// ============================================================
+// VMD 循环接缝
+//
+// MMD 的 idle 动作常把最后一帧做成第一帧的副本，循环时会在接缝处
+// 停 1 帧；也有作者的首尾姿态根本不同，循环会"跳"。
+// 这里在加载时量一次接缝，并把尾部纯停顿裁掉（不改关键帧）。
+// ============================================================
+
+/** 只依赖 track 的 times/values，便于脱离 three 单测。 */
+export interface LoopTrackLike {
+  name: string
+  times: ArrayLike<number>
+  values: ArrayLike<number>
+}
+
+export interface LoopSeamReport {
+  /** 首尾四元数最大夹角（弧度） */
+  angle: number
+  /** 首尾非四元数轨道的最大差值 */
+  delta: number
+  /** 尾部纯停顿的起点；null 表示不需要裁剪 */
+  trimTo: number | null
+}
+
+function quatAngle(a: ArrayLike<number>, ai: number, b: ArrayLike<number>, bi: number): number {
+  const dot = Math.abs(
+    (a[ai] ?? 0) * (b[bi] ?? 0)
+    + (a[ai + 1] ?? 0) * (b[bi + 1] ?? 0)
+    + (a[ai + 2] ?? 0) * (b[bi + 2] ?? 0)
+    + (a[ai + 3] ?? 0) * (b[bi + 3] ?? 0),
+  )
+  return 2 * Math.acos(Math.min(1, Math.max(-1, dot)))
+}
+
+function vectorDelta(a: ArrayLike<number>, ai: number, b: ArrayLike<number>, bi: number, stride: number): number {
+  let sum = 0
+  for (let i = 0; i < stride; i++) {
+    const d = (a[ai + i] ?? 0) - (b[bi + i] ?? 0)
+    sum += d * d
+  }
+  return Math.sqrt(sum)
+}
+
+/**
+ * 量首尾差异，并找出"尾部纯停顿"的起点。
+ *
+ * `trimTo` 的判定要区分两种"末帧回到首帧"：
+ * - `0 → 0.5 → 1 → 0.5 → 0`：运动一直持续到末帧，循环本身无缝，**不能裁**；
+ * - `0 → 0.5 → 0 → 0 → 0`：从第 3 帧起就是重复首帧的停顿，裁到停顿起点
+ *   （第 3 帧）既无缝又去掉"顿一下"。
+ *
+ * 所以找的是"末尾连续等于首帧的后缀"，裁到后缀起点；只有一条轨道在末尾
+ * 还在动（末帧 ≠ 首帧）时，说明循环本来就会跳，裁剪救不了，直接放弃。
+ * 纯计算，不修改 track 数据。
+ */
+export function measureLoopSeam(
+  tracks: readonly LoopTrackLike[],
+  duration: number,
+  epsilon = 0.01,
+): LoopSeamReport {
+  let angle = 0
+  let delta = 0
+  let holdAt: number | null = null
+  let seam = false
+
+  for (const track of tracks) {
+    const count = track.times.length
+    if (count < 2 || track.values.length < count) continue
+    const stride = Math.max(1, Math.floor(track.values.length / count))
+    const firstIndex = 0
+    const lastIndex = (count - 1) * stride
+    const diffAt = (index: number): number => (stride === 4
+      ? quatAngle(track.values, firstIndex, track.values, index)
+      : vectorDelta(track.values, firstIndex, track.values, index, stride))
+
+    const endDiff = diffAt(lastIndex)
+    if (stride === 4) angle = Math.max(angle, endDiff)
+    else delta = Math.max(delta, endDiff)
+
+    if (endDiff > epsilon) {
+      // 末帧还在动 → 循环会跳，裁剪无意义
+      seam = true
+      continue
+    }
+
+    let i = count - 1
+    while (i >= 1 && diffAt(i * stride) <= epsilon) i--
+    // i === 0 表示整条轨道都是首帧姿态，不约束裁剪点
+    if (i === 0) continue
+    const holdStart = Number(track.times[i + 1] ?? 0)
+    holdAt = Math.max(holdAt ?? 0, holdStart)
+  }
+
+  if (seam || holdAt === null) return { angle, delta, trimTo: null }
+  const trimTo = duration > 0 && holdAt > 0 && holdAt < duration - 1e-4 ? holdAt : null
+  return { angle, delta, trimTo }
+}
+
+// ============================================================
 // 头发 / 裙摆 / 丝带的程序化摆动
 //
 // 实现已迁到 utils/mmdSway.ts（模型级几何自适应）。这里保留旧导出，
