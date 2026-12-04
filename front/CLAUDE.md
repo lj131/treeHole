@@ -234,6 +234,12 @@ dist-electron/                 # 构建后的 Electron 代码
   切模型期间的旧 clip 直接丢弃。无 VMD 时 idle 权重 1，有 VMD 降到 0.25。
 - **摆动按模型几何自适应（2026-12-03，`utils/mmdSway.ts`）**：物理链按 `链名|变体号` 分组 —— **变体号不能丢**，神里绫华 `裙_0_0…裙_8_11` 是 12 条独立 9 节裙摆，旧代码合并成 108 节链导致 taper 和相位全错。校准输入是每根骨骼的世界坐标：链长定摆幅（√映射，0.6–1.7）/速度（反向），波的位置用骨骼名里的**真实节号**不是数组下标，总相位延迟 ~2.2 弧度按节数分摊；并行链按变体铺满 2π，左右配对同幅同速 + 镜像差 0.7；根→梢方向决定摆轴（竖直 X 主导 / 横向 Z 主导）。`MmdAvatar.indexBones()` 在加载时一次校准，`applySecondaryMotion()` 每帧用 `swayRotation()`；有 VMD 仍线性降权到 0.35。旧的 `parseMmdBoneChain` / `swayAngle` / `swayOptionsForChain` 仅兼容重导出，新代码别用。
 - **摆动惯性（2026-12-04）**：`mmdSway.ts` 的 `stepSwayInertia()` 把头部横摆角速度变成滞后角，**必须用临界阻尼弹簧解析解**（显式欧拉在 `ω·dt` 大时会偏离，掉帧时一大步/两小步差 35%）。`MmdAvatar.applySecondaryMotion(weight, delta)` 每帧读头部 `getWorldQuaternion()` 的前向量 yaw，与上一帧 `shortestAngleDelta()` 求差；头部偏移已在 `applyAnimations` 里加过，所以取到的是真实朝向。滞后沿链 `t^1.2` 放大、夹 ±0.07 rad；惯性轴取摆动轴的"另一半"（`swayInertiaAxes`）。模型加载/卸载要重置 `swayInertia` 和 `headYawPrev`。
+- **视线与眨眼（2026-12-04，`utils/mmdGaze.ts`）**：鼠标只写 `gazeState.targetX/Y`，
+  实际视线走 `stepGaze()`（halfLife 0.075s + `maxSpeed 4.5/s` 限速）。**只做指数逼近不够**：
+  目标从最左跳到最右第一帧仍会走一大截，必须再截断单帧位移。头/身体用
+  `stepHeadFollow()`（0.32s）滞后跟随，眼先到头后到。眨眼：`nextBlinkDelayWithGaze()`
+  按视线速度缩短间隔（最多 45%），`blinkEyePitchOffset()` 在闭眼时给眼球 +0.045 rad 上翻。
+  `getAnimationState().gaze` 给 headless 验收用。
 - **手臂基准姿态**：真实 MMD 模型多为 T-pose 导入，`MMD_ARM_REST_Z` / `MMD_ELBOW_REST_Z`
   只在无 VMD 时把双臂压成 A-pose；有 VMD 时手臂完全交给动作，别叠加基准角。
 - **表情层**：`utils/mmdAvatarAnimation.ts` 是纯计算层，`MmdAvatar.vue` 每帧先

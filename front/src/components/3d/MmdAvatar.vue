@@ -93,6 +93,17 @@ import {
   type MmdLipViseme,
 } from '@/utils/mmdLipSync'
 import {
+  blinkEyePitchOffset,
+  createGazeState,
+  createHeadFollowState,
+  nextBlinkDelayWithGaze,
+  setGazeTarget,
+  stepGaze,
+  stepHeadFollow,
+  type GazeState,
+  type HeadFollowState,
+} from '@/utils/mmdGaze'
+import {
   calibrateSwayChains,
   createSwayInertiaState,
   isSwayChain,
@@ -236,8 +247,9 @@ let reactionTargetWeight = 0
 let reactionTimer = 0
 
 let activeCue: { kind: AvatarCueKind; startedAt: number } | null = null
-let gazeX = 0
-let gazeY = 0
+/** 鼠标只写目标；实际视线是限速平滑后的 gazeState（眼先到、头后到）。 */
+let gazeState: GazeState = createGazeState()
+let headFollow: HeadFollowState = createHeadFollowState()
 let inputFocused = false
 let inputHasContent = false
 
@@ -839,18 +851,21 @@ function applyAnimations(delta: number): void {
   }
 
   // ③ 眨眼：150ms smoothstep；18% 概率连眨，左右眼强度差 4%。
+  // 扫视之后更容易眨眼：视线速度越快，下一次间隔缩得越多（最多 45%）。
+  let blinkValue = 0
   if (blinkProgress < 0) {
     if (clockElapsed >= nextBlinkAt) blinkProgress = 0
   } else {
     blinkProgress += delta / 0.15
-    applyBlink(blinkEnvelope(blinkProgress))
+    blinkValue = blinkEnvelope(blinkProgress)
+    applyBlink(blinkValue)
     if (blinkProgress >= 1) {
       blinkProgress = -1
+      blinkValue = 0
       // 眨眼间隔跟当前情绪走：笑时更勤、惊讶时几乎不眨（见 nextBlinkDelay）
-      nextBlinkAt = clockElapsed + nextBlinkDelay(
-        Math.random,
-        Math.random() < 0.18,
-        activeExpression,
+      nextBlinkAt = clockElapsed + nextBlinkDelayWithGaze(
+        nextBlinkDelay(Math.random, Math.random() < 0.18, activeExpression),
+        gazeState.speed,
       )
     }
   }
@@ -893,8 +908,12 @@ function applyAnimations(delta: number): void {
     }
   }
 
-  const followX = props.enableBodyFollow ? gazeX * 0.12 : 0
-  const followY = props.enableBodyFollow ? gazeY * 0.08 : 0
+  // 眼睛先到（halfLife 0.075s）、头/身体慢半拍（0.32s）——
+  // 直接拿鼠标值同步转头会像"被鼠标拽着"，没有"人在看"的感觉。
+  gazeState = stepGaze(gazeState, delta)
+  headFollow = stepHeadFollow(headFollow, gazeState.x, gazeState.y, delta)
+  const followX = props.enableBodyFollow ? headFollow.x * 0.12 : 0
+  const followY = props.enableBodyFollow ? headFollow.y * 0.08 : 0
   // 呼吸随情绪走：激动时快而浅、放松时慢而深（见 breathProfile）
   const breathShape = breathProfile(activeExpression)
   const breath = Math.sin(clockElapsed * breathShape.speed) * breathShape.amplitude
@@ -941,8 +960,9 @@ function applyAnimations(delta: number): void {
     -armBend * 0.5, 0, MMD_ELBOW_REST_Z.right * armRestWeight)
 
   if (props.enableGazeControl) {
-    const eyeYaw = gazeX * 0.12 + cueGazeX
-    const eyePitch = gazeY * 0.08 + cueGazeY
+    const eyeYaw = gazeState.x * 0.12 + cueGazeX
+    // 闭眼瞬间眼球轻微上翻（Bell），睁开回正；眼皮漏缝时这点偏移最像真人。
+    const eyePitch = gazeState.y * 0.08 + cueGazeY + blinkEyePitchOffset(blinkValue)
     applyBone(getBone(['左目', 'lefteye']), eyePitch, eyeYaw, 0)
     applyBone(getBone(['右目', 'righteye']), eyePitch, eyeYaw, 0)
   }
@@ -1114,14 +1134,21 @@ defineExpose({
     cue: activeCue?.kind ?? null,
     /** 头部转动带出的头发滞后角，供真浏览器验收 */
     swayInertia: Number(swayInertia.value.toFixed(5)),
+    /** 平滑后的视线与速度，供真浏览器验收（看是否限速、是否跟手） */
+    gaze: {
+      x: Number(gazeState.x.toFixed(4)),
+      y: Number(gazeState.y.toFixed(4)),
+      targetX: Number(gazeState.targetX.toFixed(4)),
+      targetY: Number(gazeState.targetY.toFixed(4)),
+      speed: Number(gazeState.speed.toFixed(3)),
+    },
   }),
   updateGazePosition: (x: number, y: number) => {
-    gazeX = Math.max(-1, Math.min(1, (x - 0.5) * 2))
-    gazeY = Math.max(-1, Math.min(1, (0.5 - y) * 2))
+    // 只写目标；平滑、限速、头眼分层都在 applyAnimations 里做。
+    gazeState = setGazeTarget(gazeState, (x - 0.5) * 2, (0.5 - y) * 2)
   },
   clearGazeMouse: () => {
-    gazeX = 0
-    gazeY = 0
+    gazeState = setGazeTarget(gazeState, 0, 0)
   },
   updateInputState: (focused: boolean, hasContent: boolean) => {
     inputFocused = focused
@@ -1129,7 +1156,7 @@ defineExpose({
   },
   getGazeMode: () => {
     if (inputFocused) return inputHasContent ? 'typing' : 'thinking'
-    return gazeX || gazeY ? 'mouse' : 'idle'
+    return gazeState.targetX || gazeState.targetY ? 'mouse' : 'idle'
   },
   dispose: () => {
     clearCue()

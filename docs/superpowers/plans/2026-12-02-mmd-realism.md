@@ -394,3 +394,39 @@ sad → 困る 0.9 + 口角下げ 0.36。
   要"帧率无关"就得用解析解，别只靠调小步长。
 - headless 验收依赖后端（模型资源 8000 端口）；这次后端没在跑，
   `waitForFunction` 超时 30 秒。先 `curl /health` 确认再跑。
+
+---
+
+## 十三、第八轮：视线平滑与眨眼联动（2026-12-04）
+
+### 问题：鼠标一动，眼睛瞬移、头同步转
+
+旧实现 `updateGazePosition()` 把归一化坐标**直接**写进眼球骨骼，
+头部又用同一个 `gazeX` 乘系数跟随 —— 眼和头同步，像被一根杆子连起来。
+真人眼睛先到（saccade 快但有上限），头部慢半拍；扫视之后更容易眨眼；
+闭眼瞬间眼球还会轻微上翻（Bell's phenomenon）。
+
+### 做法
+
+新模块 `front/src/utils/mmdGaze.ts`（纯函数）：
+
+- `GazeState` 把「鼠标目标」和「平滑后的实际视线」分开；`stepGaze()` 先按
+  halfLife 0.075s 指数逼近，再按 `maxSpeed 4.5 /s` 截断单帧位移 ——
+  只做指数逼近的话，目标从最左跳到最右第一帧仍会走一大截，限速才像"转过去"。
+- `stepHeadFollow()`：头/身体 halfLife 0.32s，明显慢于眼睛。眼先到头后到。
+- `nextBlinkDelayWithGaze()`：视线速度越快，下一次眨眼间隔缩得越多（最多 45%，
+  下限 0.35s）——「看完新目标眨一下」。
+- `blinkEyePitchOffset()`：眨眼包络 0..1 驱动眼球上翻，峰值 +0.045 rad。
+- `MmdAvatar` 的 `updateGazePosition()` 只写目标；每帧 `stepGaze` + `stepHeadFollow`；
+  `getAnimationState().gaze` 暴露平滑值与速度供验收。
+
+### 验收
+
+- `mmdGaze.spec.ts` 12 条：逐步逼近不一帧到位、单帧位移不超过 maxSpeed×dt、
+  最终收敛、速度升降、异常 dt、头部比眼睛慢、眨眼缩短有上下限、上翻包络。
+- 前端全量 **382** 条绿；`type-check` / `lint:ci` / `build` 全绿；
+  CI 条件 E2E 3 passed / 9 skipped。
+- headless（不弹窗）真浏览器：一帧甩到最右，首帧 gaze.x 只有 **0.30**（限速生效），
+  最终收敛 1.00、速度回落到 0；`左目/右目` 骨骼 rotation.y = **0.12**
+  （= gaze.x × 0.12，眼球真的转了）；回中后 0.0041；无 pageerror。
+  截图 `D:/mmmy/3d-verify/gaze-right.png`。
