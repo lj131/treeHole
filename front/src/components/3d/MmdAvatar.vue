@@ -129,6 +129,11 @@ import {
   type MmdSwayCalibration,
   type SwayInertiaState,
 } from '@/utils/mmdSway'
+import {
+  ALL_DETAIL_MORPH_NAMES,
+  expressionDetailMorphs,
+  type DetailAsymmetry,
+} from '@/utils/mmdExpressionDetail'
 import { lipSyncEngine } from './LipSyncEngine'
 
 type AvatarExpression = MmdExpression
@@ -416,6 +421,7 @@ const MANAGED_MORPH_KEYS = new Set<string>(
     ...BLINK_LEFT_MORPHS,
     ...BLINK_RIGHT_MORPHS,
     ...ALL_MOUTH_MORPH_NAMES,
+    ...ALL_DETAIL_MORPH_NAMES,
   ].map(normalizeMorphName),
 )
 
@@ -944,6 +950,16 @@ function applyAnimations(delta: number): void {
   for (const accent of expressionAccents(finalExpressions)) {
     addMorph(accent.morphs, accent.weight)
   }
+  // ②c 微细节：眉毛（上/下/前）+ 眼角 + 眼神。神里绫华有整套 morph 但
+  // 旧代码只用了主表情 —— 补上这层，笑才有笑眼、生气才真在皱眉。
+  // 相位用 clockElapsed 缓慢变化，左右眉有微小差异（完全对称像机器人）。
+  const detailAsym: DetailAsymmetry = {
+    phase: clockElapsed * 0.27,
+    amount: 0.14,
+  }
+  for (const detail of expressionDetailMorphs(finalExpressions, detailAsym, morphs.keys())) {
+    addMorph([detail.name], detail.weight)
+  }
 
   // ③ 眨眼：150ms smoothstep；18% 概率连眨，左右眼强度差 4%。
   // 扫视之后更容易眨眼：视线速度越快，下一次间隔缩得越多（最多 45%）。
@@ -1238,6 +1254,17 @@ defineExpose({
     idleWeight: activeAction ? IDLE_WEIGHT_WITH_MOTION : 1,
     viseme,
     cue: activeCue?.kind ?? null,
+    /** 细节 morph 的实际权重快照，供真浏览器验收眉毛/眼角是否真的动了 */
+    detailMorphs: (() => {
+      const snapshot: Record<string, number> = {}
+      for (const name of ALL_DETAIL_MORPH_NAMES) {
+        const refs = morphs.get(normalizeMorphName(name))
+        const raw = refs?.[0]?.mesh.morphTargetInfluences?.[refs[0].index] ?? 0
+        const value = Number(raw.toFixed(4))
+        if (value > 0.001) snapshot[name] = value
+      }
+      return snapshot
+    })(),
     /** 呼吸状态：吸快呼慢 + 偶发深呼吸，供真浏览器验收 */
     breath: {
       value: Number(breathState.value.toFixed(4)),

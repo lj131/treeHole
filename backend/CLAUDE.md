@@ -506,7 +506,7 @@ Character definitions in `data/characters/{id}.json` are static (read-only after
 - **列表摘要**：`get_all_characters()` 返回精简的 `model3d: {url, format, enabled}`（未绑定为 `null`），前端用它在角色卡上显示 3D 标识。
 - **前端字段语义**：`scale` 在前端被解释为「取景远近」（`cameraPadding / scale`），因为 `ThreeScene.frameObject()` 会自动把模型框满画面，直接改 `mesh.scale` 会被自动取景抵消。
 - **口型是纯前端事**：后端只负责把 PMX/贴图/VMD 按相对路径托管好；五元音到 morph 的映射在 `front/src/utils/mmdLipSync.ts`，按模型实际 morph 名解析（神里绫华用假名 `あ/い/う/え/お`）。后端不需要也不应该存表情别名表。
-- 同理，头发/裙摆的摆动参数与惯性响应都由前端 `front/src/utils/mmdSway.ts` 从骨骼世界坐标现场校准/积分；视线平滑与眨眼联动在 `front/src/utils/mmdGaze.ts`；呼吸节律（吸快呼慢/深呼吸/微张嘴）在 `front/src/utils/mmdBreath.ts`；VMD 过渡与循环接缝在 `front/src/utils/mmdAvatarAnimation.ts`；人像画质档位（MSAA/SSAO）在 `front/src/utils/mmdVisualQuality.ts`。后端只负责把 VMD 原样托管，不解析、不缓存动画参数。
+- 同理，头发/裙摆的摆动参数与惯性响应都由前端 `front/src/utils/mmdSway.ts` 从骨骼世界坐标现场校准/积分；视线平滑与眨眼联动在 `front/src/utils/mmdGaze.ts`；呼吸节律（吸快呼慢/深呼吸/微张嘴）在 `front/src/utils/mmdBreath.ts`；表情微细节（眉毛/眼角/眼神，按模型实际 morph 列表降级）在 `front/src/utils/mmdExpressionDetail.ts`；VMD 过渡与循环接缝在 `front/src/utils/mmdAvatarAnimation.ts`；人像画质档位（MSAA/SSAO）在 `front/src/utils/mmdVisualQuality.ts`。后端只负责把 VMD 原样托管，不解析、不缓存动画参数。
 - **写实模型接入**：后端已支持 `.vrm/.glb/.gltf` 走 `POST /character/model`、PMX/PMD 走 `/character/model/mmd`，无需为新模型加接口。用户若想换成真人写实模型，见 `docs/superpowers/plans/2026-12-04-realistic-model-plan.md`（含格式兼容性与授权注意事项）。
 
 ### World Files

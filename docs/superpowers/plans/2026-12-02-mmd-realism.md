@@ -580,3 +580,52 @@ sad → 困る 0.9 + 口角下げ 0.36。
   改完入口等 Vite HMR 稳定再跑，否则 `page.evaluate` 报 context destroyed。
 - 脸部特写不能靠改 `camera.position` —— 镜头呼吸每帧从 `cameraBasePosition`
   重算会覆盖；要从截图裁剪放大做对比。
+
+---
+
+## 十七、第十二轮：表情微细节（2026-12-05）
+
+### 关键发现：62 个 morph，旧代码只用了约 15 个
+
+用 headless 把神里绫华 PMX 的 `morphTargetDictionary` 全部 dump 出来
+（`D:/mmmy/3d-verify/morph-list.json`），共 **62 个 morph**。其中一整套
+**眉毛**（`上/下/前` + `上左/上右/下左/下右/前左/前右`）、
+**眼角**（`眼角上/眼角下/下眼上`）、**眼神**（`瞳小/ハイライト消/星目`）
+在旧代码里**完全没用上** —— 表情只靠主 morph（`笑い/怒り`…）+ 嘴角，
+所以看着像"换了张脸"，而不是"在表达情绪"。
+
+### 做法
+
+新模块 `front/src/utils/mmdExpressionDetail.ts`（纯函数）：
+
+- 按主导表情补一层眉毛/眼角/眼神细节，权重 0.08–0.42，永远压过主 morph：
+  - 开心：眼角上 + 下眼上 + 星目，眉尾轻扬；
+  - 生气：眉压低 + 眉前皱 + 眼角下 + 瞳小；
+  - 惊讶：眉上扬 + 瞳小；难过：眼角下 + 眉内侧上扬。
+- 左右眉用缓慢 `sin(phase)` 制造微小不对称（完全对称像机器人），
+  幅度只有 ±14%，不是抖动。
+- 按模型**实际 morph 列表**匹配：有左右变体就分别写，没有就退回共用
+  基础 morph，完全没有就跳过（兼容别的模型）。
+- `ALL_DETAIL_MORPH_NAMES` 并入 `MANAGED_MORPH_KEYS`，否则 VMD 会抢通道。
+- `getAnimationState().detailMorphs` 暴露实际权重快照供 headless 验收。
+
+### 验收
+
+- `mmdExpressionDetail.spec.ts` 11 条：各表情该亮哪些 morph、权重随强度缩放、
+  不存在 morph 自动降级、左右不对称、同层只取最强表情。
+- 前端全量 **427** 条绿；`type-check` / `lint:ci` / `build` 全绿。
+- headless（不弹窗）逐表情截图 `D:/mmmy/3d-verify/expr-{expression}.png`
+  + 权重报告 `expr-report.json`，确认六种表情的细节 morph 都精确落在预期档位：
+  - happy：眼角上 0.38 / 下眼上 0.22 / 星目 0.18 / 眉上左右 0.10 / 0.14；
+  - angry：眉下 0.36 / 0.43 + 眉前 0.29 / 0.35 + 眼角下 0.16 + 瞳小 0.12；
+  - sad：眼角下 0.42 + 眉上 0.19 / 0.21；
+  - surprised：眉上 0.43 / 0.41 + 瞳小 0.30；
+  - relaxed：全部低权重；neutral：空。左右眉有微小不对称，无 pageerror。
+
+### 踩坑
+
+- 验收脚本设置表情后只等 500ms 会读到**上一帧**的 morph 快照：
+  `setExpression` 走 `smoothTowards(halfLife 0.14s)`，headless 软渲染帧率低，
+  要等 1.5s 表情才收敛，否则 report 会整体错一格（angry 读到 happy 的值）。
+- `getAnimationState().detailMorphs` 读的是 morphTargetInfluences，
+  在 `clearManagedMorphs()` 清零和重写之间读会拿到旧值；等表情稳定后再读。
