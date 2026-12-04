@@ -14,6 +14,7 @@
       :framing="framing"
       :light-scale="MMD_LIGHT_SCALE"
       :enable-shadow-map="false"
+      :portrait-quality="true"
       @scene-ready="onSceneReady"
       @frame="onFrame"
     />
@@ -539,6 +540,8 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
         = (profile.sheen ?? 0) > 0
         || (profile.clearcoat ?? 0) > 0
         || (profile.anisotropy ?? 0) > 0
+        || (profile.sssSheen ?? 0) > 0
+        || (profile.specularIntensity ?? 0) > 0
 
       const base = {
         color: src.color?.clone() ?? new THREE.Color(0xffffff),
@@ -572,6 +575,16 @@ function upgradeMmdMaterials(root: THREE.Object3D): void {
             clearcoatRoughness: profile.clearcoatRoughness ?? 0,
             anisotropy: profile.anisotropy ?? 0,
             anisotropyRotation: profile.anisotropyRotation ?? 0,
+            // 皮肤用暖色 sheen 近似次表面散射：脸颊/耳廓掠射角泛一点血色。
+            // 布料/头发的 sheen 用的是上面那个冷白色，两者不能互相覆盖。
+            ...((profile.sssSheen ?? 0) > 0
+              ? {
+                  sheen: profile.sssSheen,
+                  sheenColor: new THREE.Color(profile.sssColor ?? 0xffb9a8),
+                  sheenRoughness: 0.85,
+                }
+              : {}),
+            specularIntensity: profile.specularIntensity ?? 1,
           })
         : new THREE.MeshStandardMaterial(base)
       // MMD 的半透明裙摆/头发依赖材质排序，保留原来的 polygonOffset 与渲染顺序

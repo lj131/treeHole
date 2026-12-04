@@ -529,3 +529,54 @@ sad → 困る 0.9 + 口角下げ 0.36。
   `Execution context was destroyed`；改完入口等热更新稳定再跑。
 - headless 外部每 100ms 采样得到的吸气占比约 0.58，与理论的 0.42 有偏差
   （采样点与低帧率 RAF 锁相）；精确比例由固定 dt 的单测钉住，别拿外部采样当实现指标。
+
+---
+
+## 十六、第十一轮：渲染质感升级（2026-12-04）
+
+### 问题：不是模型面数不够，是 MSAA 被后处理吃掉了
+
+用户反馈「脸型头发太粗糙，能不能真实一点」。诊断后发现一个硬 bug：
+`WebGLRenderer({ antialias: true })` 只对默认帧缓冲有效，一旦启用
+`EffectComposer` 做后处理，场景先渲染到离屏 buffer（默认 `multisampling: 0`），
+**MSAA 完全失效** —— 边缘锯齿正是"粗糙感"的最大技术来源。
+
+同时确认了一个无法用代码解决的边界：**脸型/发型是模型几何**。
+神里绫华 PMX 只有 1.28MB，脸是画在贴图上的二次元平面脸，没有鼻梁/颧骨起伏，
+头发是成块几何片。渲染层能提升质感，但改不了骨相。写实方案另见
+`2026-12-04-realistic-model-plan.md`。
+
+### 做法
+
+- 新模块 `front/src/utils/mmdVisualQuality.ts`（纯函数）：按 WebGL 版本 +
+  设备能力 + 画布大小选画质档位（high/medium/low/minimal），决定 MSAA 采样数、
+  是否上 SSAO、亮度/对比微调。透明浮出模式一律 minimal（后处理会出方形暗影）。
+- `ThreeScene`：`EffectComposer` 显式传 `multisampling`（WebGL2 才有效）+
+  `HalfFloatType` 帧缓冲；高档加 `NormalPass` + `SSAOEffect`（半径 0.045、
+  强度 0.4、中性冷灰，二次元脸稍强就糊出脏斑），并加 `BrightnessContrastEffect`。
+  新增 `getQualityInfo()` 供真浏览器验收。
+- `mmdMaterial.ts`：皮肤加暖色 sheen 近似次表面散射（0.09，脸颊/耳廓掠射角泛血色）；
+  眼睛加 `specularIntensity 1.4`（瞳孔高光更湿润）。
+- `MmdAvatar`：`needsPhysical` 判断纳入新字段；ThreeScene 传 `portrait-quality=true`，
+  只给 MMD 开这套（VRM 的 MToon 挂 SSAO 会出脏斑）。
+
+### 验收
+
+- 单测：`mmdVisualQuality.spec.ts` 7 条 + `mmdMaterial.spec.ts` 3 条；
+  前端全量 **416** 条绿；`type-check` / `lint:ci` / `build` 全绿。
+- headless（不弹窗）真浏览器：`webgl2: true`、档位 `high`、
+  `multisampling: 4`、`ssao: true`、`compositing: true`，无 pageerror。
+- 前后对比截图 `D:/mmmy/3d-verify/look-compare-face.png`：
+  边缘从锯齿变平滑、脸颊不再偏灰、眼睛高光更清晰、无脏斑黑边。
+  全身照 `look-full.png`，报告 `look-report.json`。
+
+### 踩坑
+
+- `antialias: true` 在 EffectComposer 下**无效**，必须设 composer 的 `multisampling`；
+  只改 renderer 构造参数是假优化。
+- SSAO 第一版用强度 0.55 + 暖褐色 `0x2a1620`，脸颊糊出一层灰；
+  降到 0.4 + 中性冷灰 `0x10121c` 才干净。
+- 验收入口要给 `MmdAvatar` 传**完整** `modelUrl`（组件只处理 resource_path/VMD）；
+  改完入口等 Vite HMR 稳定再跑，否则 `page.evaluate` 报 context destroyed。
+- 脸部特写不能靠改 `camera.position` —— 镜头呼吸每帧从 `cameraBasePosition`
+  重算会覆盖；要从截图裁剪放大做对比。

@@ -130,3 +130,23 @@ describe('roughnessFromShininess — MMD 的 shininess 普遍很小', () => {
     expect(roughnessFromShininess(200)).toBeCloseTo(0.42, 5)
   })
 })
+
+describe('mmdMaterialProfile — 人像质感增强', () => {
+  it('皮肤带暖色次表面散射 sheen，但幅度保守', () => {
+    const skin = mmdMaterialProfile('肌')
+    expect(skin.sssSheen).toBeGreaterThan(0)
+    expect(skin.sssSheen).toBeLessThan(0.12)
+    expect(skin.sssColor).toBeTruthy()
+  })
+
+  it('眼睛有更强的镜面高光（湿润感）', () => {
+    const eye = mmdMaterialProfile('目')
+    expect(eye.specularIntensity).toBeGreaterThan(1)
+    expect(eye.clearcoat).toBe(1)
+  })
+
+  it('布料/头发不带 sssSheen（否则暖色会盖掉冷白绒光）', () => {
+    expect(mmdMaterialProfile('服').sssSheen).toBeUndefined()
+    expect(mmdMaterialProfile('髪').sssSheen).toBeUndefined()
+  })
+})

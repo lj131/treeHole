@@ -40,6 +40,19 @@ export interface MmdMaterialProfile {
   anisotropy?: number
   /** 各向异性方向（弧度）；0 = 沿 U 方向 */
   anisotropyRotation?: number
+  /**
+   * 次表面散射近似（`MeshPhysicalMaterial.sheen` 的暖色版本）。
+   *
+   * 皮肤真正通透的原因不是表面反光，而是光进入表皮后被血肉散射再从
+   * 边缘透出来 —— 鼻梁、耳廓、脸颊边缘会泛一层暖红。MMD 模型只有一张
+   * diffuse 贴图，做不了真 SSS；用一层暖色 sheen 能补回大半观感。
+   * 数值刻意小（0.1 左右），大了会在二次元平涂脸上显出脏橙色边。
+   */
+  sssSheen?: number
+  /** 透光的颜色，偏暖粉 */
+  sssColor?: number
+  /** 高光层锐度：眼睛泪膜用，越小越像刚哭过的湿润感 */
+  specularIntensity?: number
 }
 
 /** 归一化材质名：去空格、转小写，日文汉字/假名原样保留 */
@@ -71,6 +84,9 @@ const RULES: readonly Rule[] = [
       envMapIntensity: 2.4,
       clearcoat: 1.0,
       clearcoatRoughness: 0.04,
+      // three 0.185 的 MeshPhysicalMaterial 有 specularIntensity：
+      // 1.4 让瞳孔上出现一个更小更亮的点，眼神从"贴纸"变"湿润"。
+      specularIntensity: 1.4,
     },
   },
   {
@@ -111,6 +127,10 @@ const RULES: readonly Rule[] = [
       envMapIntensity: 1.05,
       clearcoat: 0.1,
       clearcoatRoughness: 0.42,
+      // 边缘透光：脸颊/耳廓掠射角泛一点暖红，Flat 的贴图脸才有"肉感"。
+      // 0.09 是实测上限，再多二次元平涂脸会显出脏橙色描边。
+      sssSheen: 0.09,
+      sssColor: 0xffb9a8,
     },
   },
   {

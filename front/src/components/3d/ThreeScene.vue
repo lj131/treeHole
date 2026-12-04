@@ -20,6 +20,10 @@ import {
   RenderPass,
   BloomEffect,
   VignetteEffect,
+  BrightnessContrastEffect,
+  SSAOEffect,
+  NormalPass,
+  type Effect,
 } from 'postprocessing';
 import { ParticleField } from './ParticleField';
 import { computeFraming, type Framing } from '@/utils/avatar3d';
@@ -30,6 +34,7 @@ import {
   stepAdaptiveQuality,
   type AdaptiveState,
 } from '@/utils/renderBudget';
+import { selectVisualQuality, type VisualQuality } from '@/utils/mmdVisualQuality';
 
 export type { Framing };
 
@@ -75,6 +80,14 @@ interface Props {
    * 传 false 能省掉每帧一次 2048² 的深度 pass。
    */
   enableShadowMap?: boolean;
+  /**
+   * 是否按「人像」质量档渲染（MMD 传 true）。
+   *
+   * 只有 MMD 走物理材质 + 二次元贴图脸，才需要 MSAA/SSAO/锐化这一套。
+   * VRM 的 MToon 是 cel-shading，挂 SSAO 会在平坦色块上糊出脏斑，
+   * 所以默认 false，由 MmdAvatar 显式打开。
+   */
+  portraitQuality?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -93,6 +106,7 @@ const props = withDefaults(defineProps<Props>(), {
   lightScale: 1,
   enableCameraBreath: true,
   enableShadowMap: true,
+  portraitQuality: false,
 });
 
 /**
@@ -144,6 +158,10 @@ let backgroundTexture: THREE.Texture | null = null;
 let cameraBasePosition: THREE.Vector3 | null = null;
 /** 自适应画质状态：连续掉帧时把像素密度降下来（只降不升，避免闪烁） */
 let adaptiveState: AdaptiveState = { pixelRatio: 2, lowFpsSeconds: 0 };
+/** 人像画质档位（MSAA/SSAO/锐化），在 initScene 里按 WebGL 版本 + 设备能力算一次 */
+let visualQuality: VisualQuality | null = null;
+/** NormalPass 由 EffectComposer 托管，这里留引用只是为了拿它的法线纹理给 SSAO */
+let normalPass: NormalPass | null = null;
 
 const containerStyle = computed(() => ({
   width: `${props.width}px`,
@@ -201,8 +219,55 @@ const initScene = () => {
 
   // 后处理：Bloom + Vignette（透明浮出模式下自动跳过）
   if (usePostProcessing.value) {
-    composer = new EffectComposer(renderer);
+    // WebGL2 才能给 composer 的离屏 buffer 开 MSAA —— renderer 构造时的
+    // `antialias: true` 只作用于默认帧缓冲，走 composer 时完全无效。
+    // 这是"开了后处理反而更锯齿"的根因，必须显式设 multisampling。
+    const webgl2 = renderer.capabilities.isWebGL2;
+    visualQuality = props.portraitQuality
+      ? selectVisualQuality({
+          cores: navigator.hardwareConcurrency,
+          memoryGb: (navigator as unknown as { deviceMemory?: number }).deviceMemory,
+          isMobile: /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent),
+          webgl2,
+          transparent: props.transparent,
+          largeCanvas: props.width >= 400,
+        })
+      : null;
+
+    composer = new EffectComposer(renderer, {
+      multisampling: visualQuality?.multisampling ?? 0,
+      // HalfFloat 让 ACES 之前的中间色保留高动态范围，金属/高光不会先被
+      // 8bit 截断成一坨白（WebGL2 才支持，这里按能力交给库自己处理）。
+      frameBufferType: webgl2 ? THREE.HalfFloatType : THREE.UnsignedByteType,
+    });
     composer.addPass(new RenderPass(scene, camera));
+
+    // SSAO：眼窝 / 发丝层叠 / 衣褶的接触阴影，是"贴纸脸 → 立体"的关键一层。
+    // 只在高档（WebGL2 + 桌面 + 大画布）开；NormalPass 会多渲一遍场景，
+    // 弱设备不值当。失败不能让整个场景白屏 —— 后处理是锦上添花。
+    if (visualQuality?.ssao) {
+      try {
+        normalPass = new NormalPass(scene, camera, { resolutionScale: 0.5 });
+        composer.addPass(normalPass);
+        const ssao = new SSAOEffect(camera, normalPass.texture, {
+          samples: 9,
+          rings: 4,
+          radius: visualQuality.ssaoRadius,
+          intensity: visualQuality.ssaoIntensity,
+          luminanceInfluence: 0.5,
+          resolutionScale: 0.5,
+          // 用中性冷灰而非暖褐：暖色 AO 叠在二次元肤色上会显脏。
+          color: new THREE.Color(0x10121c),
+        });
+        composer.addPass(new EffectPass(camera, ssao));
+      } catch (err) {
+        console.warn('[ThreeScene] SSAO 初始化失败，退回无遮蔽渲染:', err);
+        if (normalPass) {
+          composer.removePass(normalPass);
+          normalPass = null;
+        }
+      }
+    }
 
     const bloom = new BloomEffect({
       intensity: 0.15,
@@ -216,7 +281,14 @@ const initScene = () => {
       offset: 0.5,
     });
 
-    composer.addPass(new EffectPass(camera, bloom, vignette));
+    const effects: Effect[] = [bloom, vignette];
+    if (visualQuality && (visualQuality.brightness !== 0 || visualQuality.contrast !== 0)) {
+      effects.push(new BrightnessContrastEffect({
+        brightness: visualQuality.brightness,
+        contrast: visualQuality.contrast,
+      }));
+    }
+    composer.addPass(new EffectPass(camera, ...effects));
   }
 
   setupLights();
@@ -617,6 +689,14 @@ defineExpose({
   camera: () => camera,
   renderer: () => renderer,
   controls: () => controls,
+  /** 真浏览器验收用：确认实际生效的画质档位 / MSAA 采样数 / SSAO 开关 */
+  getQualityInfo: () => ({
+    webgl2: renderer?.capabilities.isWebGL2 ?? false,
+    tier: visualQuality?.tier ?? 'default',
+    multisampling: visualQuality?.multisampling ?? 0,
+    ssao: visualQuality?.ssao ?? false,
+    compositing: !!composer,
+  }),
   frameObject,
   updateSize,
   dispose,
