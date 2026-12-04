@@ -248,6 +248,7 @@ dist-electron/                 # 构建后的 Electron 代码
 - **A-pose 修正按骨骼判断**：`motionBones` 记录每份 VMD 动画到的骨骼（track 名
   取第一个 `.` 之前），`motionAnimates(['左腕'])` 为 false 才压 A-pose。
   只动 `センター` 的 VMD 不能让角色平举成 T-pose（真机截图抓到过）。
+- **呼吸节律（2026-12-04，`utils/mmdBreath.ts`）**：`stepBreath()` 用相位状态机 —— 吸气短（0.42 周期）、呼气长，两端 `smootherStep` 速度归零；深呼吸按情绪随机间隔触发，深度平滑升降；`triggerDeepBreath()` 给 `sigh` cue 用；`breathMouthWeight()` 在深呼吸时微张嘴、说话时让位。内部按 0.05s 固定子步积分保证帧率无关，超 1s 的 delta 夹住。**别用 `clockElapsed` 直接算 sin**。`MmdAvatar` 加载时重置呼吸状态，`getAnimationState().breath` 供 headless 验收。注意 `MmdAvatar` 的 `modelUrl` 入参必须是完整 URL（组件只把 `resource_path`/VMD URL 过 `toModelUrl()`）。
 - **手臂基准姿态**：真实 MMD 模型多为 T-pose 导入，`MMD_ARM_REST_Z` / `MMD_ELBOW_REST_Z`
   只在无 VMD 时把双臂压成 A-pose；有 VMD 时手臂完全交给动作，别叠加基准角。
 - **表情层**：`utils/mmdAvatarAnimation.ts` 是纯计算层，`MmdAvatar.vue` 每帧先

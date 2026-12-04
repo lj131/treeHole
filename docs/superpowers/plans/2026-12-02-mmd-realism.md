@@ -483,3 +483,49 @@ sad → 困る 0.9 + 口角下げ 0.36。
   文件错位，解析报 `Offset is outside the bounds of the DataView`。
 - VMD 末尾还有 `morphCount` / `cameraCount` 两个 uint32，缺了同样越界。
 - 解析器按 `骨骼名.quaternion` 命名 track；判断"是否动画到某骨骼"要取第一个点之前的部分。
+
+---
+
+## 十五、第十轮：呼吸节律自然化（2026-12-04）
+
+### 问题：固定正弦 = 机械感
+
+旧实现是 `breath = sin(clockElapsed * speed) * amplitude`：吸和呼各占半个周期、
+幅度永远一样、从不深呼吸。情绪只改频率/幅度，改不了节律本身。
+
+### 做法
+
+新模块 `front/src/utils/mmdBreath.ts`（纯函数，不依赖 three / DOM）：
+
+- 相位状态机 + `smootherStep`：吸气段短（`inhaleRatio` 默认 0.42）、呼气段长，
+  两端速度归零，吸→呼→吸的折返点不硬；
+- 每隔若干完整周期触发一次**深呼吸**，深度按 0.35s 半衰期平滑升到 1.45 倍
+  再回落；间隔与倍率按情绪变化（惊讶 4–9 周期、1.7 倍；放松 12–24 周期、1.6 倍）；
+- `triggerDeepBreath()` 让 `sigh` cue 立刻带出一口气，不用等随机计时器；
+- `breathMouthWeight()` 在深呼吸时给「あ」最多 0.12 的微张嘴，
+  说话时（intensity > 0.02）完全让位给元音口型；
+- `stepBreath()` 内部按 **0.05s 固定子步**积分，掉帧 / 120Hz 屏幕相位一致；
+  超过 1s 的 delta 夹住，切回标签页不会"喘一大气"。
+- `MmdAvatar` 不再用 `clockElapsed` 算呼吸；加载时重置；`getAnimationState().breath`
+  暴露 value / phase / cycle / depth / inhaling / deep / bodyRotation 供验收。
+
+### 验收
+
+- `mmdBreath.spec.ts` 14 条：吸呼时长比、折返点平滑、深呼吸触发与回落、
+  持续周期数、cue 触发、帧率无关、超长 delta、信号有界、张嘴权重。
+- 前端全量 **406** 条绿；`type-check` / `lint:ci` / `build` 全绿；
+  后端 pytest 全绿；CI 条件 E2E 3 passed / 9 skipped。
+- headless（不弹窗，deviceScaleFactor=2）真浏览器：自然段 2 个周期、
+  上半身骨骼 ±0.018 rad；`sigh` 后 `deep: true`、深度峰值 **1.4482**、
+  骨骼峰值 **0.02577 rad**（约 1.43 倍），无 pageerror。
+  截图 `D:/mmmy/3d-verify/breath-{natural,deep}.png`，报告 `breath-report.json`。
+
+### 踩坑
+
+- 验收入口给 `MmdAvatar` 的 `modelUrl` 必须是**完整 URL** —— 组件内部只把
+  `mmd.resource_path` / VMD URL 过 `toModelUrl()`，模型主文件直接用调用方传的 URL。
+  传相对路径会拿到 Vite 的 `index.html`，报 `Unknown model file extension .<!d.`。
+- Vite HMR 会在编辑后刷新页面，正在跑的 `page.evaluate` 报
+  `Execution context was destroyed`；改完入口等热更新稳定再跑。
+- headless 外部每 100ms 采样得到的吸气占比约 0.58，与理论的 0.42 有偏差
+  （采样点与低帧率 RAF 锁相）；精确比例由固定 dt 的单测钉住，别拿外部采样当实现指标。

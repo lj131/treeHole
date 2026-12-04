@@ -58,7 +58,6 @@ import {
   advanceMotionTransition,
   ACCENT_MORPH_NAMES,
   blendMmdExpressions,
-  breathProfile,
   blinkEnvelope,
   clamp01,
   createMotionTransition,
@@ -107,6 +106,14 @@ import {
   type GazeState,
   type HeadFollowState,
 } from '@/utils/mmdGaze'
+import {
+  breathMouthWeight,
+  breathOptions,
+  createBreathState,
+  stepBreath,
+  triggerDeepBreath,
+  type BreathState,
+} from '@/utils/mmdBreath'
 import {
   calibrateSwayChains,
   createSwayInertiaState,
@@ -228,6 +235,8 @@ let previousMotionUrl = ''
 let motionLoadToken = 0
 let clockElapsed = 0
 let spinAngle = 0
+/** 呼吸节律：吸快呼慢 + 偶发深呼吸；与 clockElapsed 解耦，掉帧也不会跳相位。 */
+let breathState: BreathState = createBreathState()
 
 interface MorphRef {
   mesh: THREE.Mesh
@@ -785,6 +794,7 @@ async function loadModel(url: string): Promise<void> {
     if (motion) void loadMotion(root, motion)
 
     clockElapsed = 0
+    breathState = createBreathState()
     blinkProgress = -1
     nextBlinkAt = 1.2 + Math.random() * 2
     lipFrame = { intensity: 0, brightness: null }
@@ -838,6 +848,8 @@ function playCue(kind: AvatarCueKind): void {
   const spec = CUE_SPECS[kind]
   cueTargetName = spec.expression ?? null
   cueTargetWeight = spec.weight ?? 0
+  // 叹气 cue 不该只是肩膀动一下：直接带出一口深呼吸。
+  if (kind === 'sigh') breathState = triggerDeepBreath(breathState, 1)
 }
 
 function clearCue(): void {
@@ -890,6 +902,9 @@ function applyViseme(delta: number): void {
   for (const accent of lipWidthAccents(morphs.keys(), viseme, lipFrame.intensity)) {
     addMorph(accent.morphs, accent.weight)
   }
+  // 深呼吸 / 叹气时嘴微张；说话时让位给元音，不会和台词口型打架。
+  const breathMouth = breathMouthWeight(breathState.depth, lipFrame.intensity)
+  if (breathMouth > 0) addMorph(mouthAliases.aa, breathMouth)
 }
 
 /** 每帧在 mixer 之后叠加：VMD 动画不会盖掉表情 / 嘴型 / cue。 */
@@ -983,9 +998,11 @@ function applyAnimations(delta: number): void {
   headFollow = stepHeadFollow(headFollow, gazeState.x, gazeState.y, delta)
   const followX = props.enableBodyFollow ? headFollow.x * 0.12 : 0
   const followY = props.enableBodyFollow ? headFollow.y * 0.08 : 0
-  // 呼吸随情绪走：激动时快而浅、放松时慢而深（见 breathProfile）
-  const breathShape = breathProfile(activeExpression)
-  const breath = Math.sin(clockElapsed * breathShape.speed) * breathShape.amplitude
+  // 呼吸随情绪走：吸快呼慢、偶发深呼吸（见 mmdBreath）。
+  // 这里只推进状态并取当前信号；频率/幅度/深呼吸间隔都在纯函数层。
+  const breathShape = breathOptions(activeExpression)
+  breathState = stepBreath(breathState, delta, breathShape)
+  const breath = breathState.value * breathShape.amplitude
   const applyBone = (bone: THREE.Bone | null, x: number, y: number, z: number) => {
     if (!bone) return
     bone.rotation.x += x
@@ -1208,6 +1225,17 @@ defineExpose({
     idleWeight: activeAction ? IDLE_WEIGHT_WITH_MOTION : 1,
     viseme,
     cue: activeCue?.kind ?? null,
+    /** 呼吸状态：吸快呼慢 + 偶发深呼吸，供真浏览器验收 */
+    breath: {
+      value: Number(breathState.value.toFixed(4)),
+      phase: Number(breathState.phase.toFixed(4)),
+      cycle: breathState.cycle,
+      depth: Number(breathState.depth.toFixed(4)),
+      inhaling: breathState.inhaling,
+      deep: breathState.deepCyclesLeft > 0,
+      /** 上半身骨骼实际叠加的旋转，验证呼吸真的写到了骨骼上 */
+      bodyRotation: Number((getBone(['上半身'])?.rotation.x ?? 0).toFixed(5)),
+    },
     /** 头部转动带出的头发滞后角，供真浏览器验收 */
     swayInertia: Number(swayInertia.value.toFixed(5)),
     /** 平滑后的视线与速度，供真浏览器验收（看是否限速、是否跟手） */
