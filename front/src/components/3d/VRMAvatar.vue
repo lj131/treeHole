@@ -12,6 +12,7 @@
       :background="background"
       :enable-controls="enableControls"
       :framing="framing"
+      :camera-fov="cameraFov"
       @scene-ready="onSceneReady"
       @frame="onFrame"
     />
@@ -67,6 +68,8 @@ interface Props {
   rotationY?: number;
   /** 取景留白（后端 model3d.camera_distance 换算） */
   cameraPadding?: number;
+  /** 相机垂直 FOV（度），来自角色 model3d.camera_fov */
+  cameraFov?: number;
   /** 缓慢自转（后端 model3d.auto_rotate） */
   autoRotate?: boolean;
   /** 取景方式：full = 全身入画；bust = 半身特写 */
@@ -90,6 +93,7 @@ const props = withDefaults(defineProps<Props>(), {
   modelScale: 1,
   rotationY: 0,
   cameraPadding: 1.35,
+  cameraFov: 35,
   autoRotate: false,
   framing: 'full',
   enableBodyFollow: true,
@@ -1333,6 +1337,10 @@ defineExpose({
   },
   updateInputState: (focused: boolean, hasContent: boolean) => {
     gazeController.updateInputState(focused, hasContent);
+  },
+  /** AI 生成回复期间：视线离开用户、看向斜上方（思考感） */
+  setThinking: (thinking: boolean) => {
+    gazeController.setThinking(thinking);
   },
   getGazeMode: () => gazeController.getCurrentMode(),
   dispose: () => {

@@ -17,6 +17,11 @@ export enum GazeMode {
   Input = 'input',
   /** 跟随鼠标 */
   Mouse = 'mouse',
+  /**
+   * 思考中（AI 正在生成回复）：视线偏离用户、看向斜上方，
+   * 偶尔缓慢游移 —— 真人在想事情时不会直勾勾盯着对方。
+   */
+  Thinking = 'thinking',
 }
 
 export class GazeController {
@@ -165,7 +170,28 @@ export class GazeController {
     this.modeTimer -= delta
     this.peekCooldown -= delta
 
-    // 优先级: Input > Mouse > (Saccade/Camera 交替)
+    // 优先级: Thinking > Input > Mouse > (Saccade/Camera 交替)
+    // 思考是"对外界刺激暂时不响应"，所以压过输入框聚焦和鼠标。
+    if (this.isThinking) {
+      if (this.currentMode !== GazeMode.Thinking) {
+        this.currentMode = GazeMode.Thinking
+        // modeTimer 在思考模式下当"已思考时长"用，驱动视线缓慢游移
+        this.modeTimer = 0
+      } else {
+        this.modeTimer += delta
+      }
+      return
+    }
+
+    // 从思考退出：当前模式既不是 Camera 也不是 Saccade，下面的分支都不会进，
+    // 会一直卡在 Thinking（单测抓到过）。这里显式切回注视相机。
+    if (this.currentMode === GazeMode.Thinking) {
+      this.transitionTo(GazeMode.Camera)
+      this.modeTimer =
+        this.saccadeIntervalMin + Math.random() * (this.saccadeIntervalMax - this.saccadeIntervalMin)
+      return
+    }
+
     if (this.inputFocused) {
       this.transitionTo(GazeMode.Input)
       return
@@ -246,7 +272,28 @@ export class GazeController {
       case GazeMode.Mouse:
         this.calcMouseTarget(camPos, camDir)
         break
+      case GazeMode.Thinking:
+        this.calcThinkingTarget()
+        break
     }
+  }
+
+  /**
+   * 思考模式：看向斜上方，并缓慢游移。
+   *
+   * 真人在回忆/组织语言时，视线会离开对话对象，落在斜上方的"空白处"，
+   * 且不是死盯一个点 —— 用两个不同周期的正弦叠加做缓慢游移。
+   */
+  private calcThinkingTarget(): void {
+    const base = this.cameraForwardBase.clone()
+    // 偏右上：绝大多数人是右利手，思考时向右上看的比例更高
+    base.x += 0.55
+    base.y += 0.42
+    // 缓慢游移，幅度很小（0.06），避免像在"扫描"
+    const t = this.modeTimer
+    base.x += Math.sin(t * 0.6) * 0.06
+    base.y += Math.cos(t * 0.45) * 0.05
+    this.targetLookPos.copy(base)
   }
 
   /** Camera 模式：注视相机上方（模拟看脸），加微小随机偏移 */

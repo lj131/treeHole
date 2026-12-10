@@ -15,6 +15,7 @@
       :light-scale="MMD_LIGHT_SCALE"
       :enable-shadow-map="false"
       :portrait-quality="true"
+      :camera-fov="cameraFov"
       @scene-ready="onSceneReady"
       @frame="onFrame"
     />
@@ -163,6 +164,8 @@ interface Props {
   modelScale?: number
   rotationY?: number
   cameraPadding?: number
+  /** 相机垂直 FOV（度），来自角色 model3d.camera_fov */
+  cameraFov?: number
   autoRotate?: boolean
   framing?: Framing
   enableBodyFollow?: boolean
@@ -183,6 +186,7 @@ const props = withDefaults(defineProps<Props>(), {
   modelScale: 1,
   rotationY: 0,
   cameraPadding: 1.35,
+  cameraFov: 35,
   autoRotate: false,
   framing: 'full',
   enableBodyFollow: true,
@@ -280,6 +284,14 @@ let gazeState: GazeState = createGazeState()
 let headFollow: HeadFollowState = createHeadFollowState()
 let inputFocused = false
 let inputHasContent = false
+/**
+ * 是否在"思考"（AI 正在生成回复）。
+ * 思考时视线看向斜上方并压过鼠标输入 —— 真人想事情时不会直勾勾盯着对方。
+ * 位置和 VRM 的 GazeController.calcThinkingTarget 保持一致（右上）。
+ */
+let thinking = false
+const THINKING_GAZE_X = 0.55
+const THINKING_GAZE_Y = 0.32
 
 /** MMD 专用 idle：姿势池 + 缓动；有 VMD 时降权叠加，没 VMD 时接管全身。 */
 const idlePoseTarget: MmdIdlePose = { ...NEUTRAL_MMD_POSE }
@@ -1138,8 +1150,12 @@ function applySecondaryMotion(weight: number, delta: number): void {
   }
 }
 
+/** 帧计数：仅用于 headless 验收判断渲染循环是否真的在跑 */
+let frameCount = 0
+
 function onFrame(delta: number): void {
   if (!currentRoot) return
+  frameCount += 1
   clockElapsed += delta
   revertBoneOffsets()
   // 先算好这一帧的过渡权重，再让 mixer 按新权重混合，避免慢一帧。
@@ -1249,6 +1265,7 @@ defineExpose({
   getActiveCue: () => activeCue?.kind ?? null,
   /** 真浏览器验收用：看动作是否真的在播、嘴型和 cue 当前落到哪一档。 */
   getAnimationState: () => ({
+    frameCount,
     motion: activeMotionUrl,
     hasMotion: !!activeAction,
     idleWeight: activeAction ? IDLE_WEIGHT_WITH_MOTION : 1,
@@ -1304,17 +1321,28 @@ defineExpose({
     })(),
   }),
   updateGazePosition: (x: number, y: number) => {
+    // 思考中鼠标不抢视线：人在想事情时不会因为鼠标动就立刻看过去。
+    if (thinking) return
     // 只写目标；平滑、限速、头眼分层都在 applyAnimations 里做。
     gazeState = setGazeTarget(gazeState, (x - 0.5) * 2, (0.5 - y) * 2)
   },
   clearGazeMouse: () => {
+    if (thinking) return
     gazeState = setGazeTarget(gazeState, 0, 0)
   },
   updateInputState: (focused: boolean, hasContent: boolean) => {
     inputFocused = focused
     inputHasContent = hasContent
   },
+  /** AI 生成回复期间：视线离开用户、看向斜上方（思考感） */
+  setThinking: (value: boolean) => {
+    if (thinking === value) return
+    thinking = value
+    // 进入思考看右上，退出回正（平滑由 stepGaze 负责）
+    gazeState = setGazeTarget(gazeState, thinking ? THINKING_GAZE_X : 0, thinking ? THINKING_GAZE_Y : 0)
+  },
   getGazeMode: () => {
+    if (thinking) return 'thinking'
     if (inputFocused) return inputHasContent ? 'typing' : 'thinking'
     return gazeState.targetX || gazeState.targetY ? 'mouse' : 'idle'
   },

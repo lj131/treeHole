@@ -29,6 +29,7 @@
           :model-scale="render.scale"
           :rotation-y="render.rotationY"
           :camera-padding="cameraPadding"
+          :camera-fov="render.cameraFov"
           :auto-rotate="render.autoRotate"
           @load-error="onLoadError"
           @model-loaded="onModelLoaded"
@@ -53,6 +54,7 @@
           :model-scale="render.scale"
           :rotation-y="render.rotationY"
           :camera-padding="cameraPadding"
+          :camera-fov="render.cameraFov"
           :auto-rotate="render.autoRotate"
           @load-error="onLoadError"
           @model-loaded="onModelLoaded"
@@ -133,6 +135,11 @@ interface Props {
   popOut?: boolean
   /** 取景方式：full = 全身；bust = 半身特写 */
   framing?: Framing
+  /**
+   * 角色是否在"思考"（AI 正在生成回复）。
+   * 思考时视线离开用户看向斜上方，比"边想边盯着你"更像真人。
+   */
+  thinking?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -153,6 +160,7 @@ const props = withDefaults(defineProps<Props>(), {
   inputState: () => ({ focused: false, hasContent: false }),
   popOut: true,
   framing: 'full',
+  thinking: false,
 })
 
 const emit = defineEmits<{
@@ -169,6 +177,7 @@ interface AvatarHandle {
   updateGazePosition?: (x: number, y: number) => void
   clearGazeMouse?: () => void
   updateInputState?: (focused: boolean, hasContent: boolean) => void
+  setThinking?: (thinking: boolean) => void
   getAnimationState?: () => {
     motion: string
     hasMotion: boolean
@@ -272,6 +281,13 @@ watch(() => props.inputState, (state) => {
   avatarRef.value?.updateInputState?.(state.focused, state.hasContent)
 }, { deep: true })
 
+// 思考注视：AI 生成回复期间视线离开用户，比"边想边盯着你"更像真人。
+// 即使没开 enableGazeControl 也传下去 —— 这是"角色在思考"的表演，不是鼠标跟随。
+watch(() => props.thinking, (value) => {
+  if (!use3d.value) return
+  avatarRef.value?.setThinking?.(value)
+}, { immediate: true })
+
 function resetModelUrl() {
   const fmt = props.modelConfig?.format?.toLowerCase()
   activeIsMmd.value = render.value.isFallback === false && (fmt === 'pmx' || fmt === 'pmd')
@@ -290,6 +306,9 @@ function onLoadError() {
 
 function onModelLoaded() {
   useStatic.value = false
+  // 组件挂载时 thinking 可能已经是 true（watch immediate 早于 ref 就绪），
+  // 模型加载完成后补一次，确保思考状态不丢。
+  avatarRef.value?.setThinking?.(props.thinking)
 }
 
 let unsubLipSync: (() => void) | null = null

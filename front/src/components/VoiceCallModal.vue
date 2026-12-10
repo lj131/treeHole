@@ -43,6 +43,7 @@
             :mood="store.mood"
             :enable-call-lip-sync="true"
             :enable-gaze-control="true"
+            :thinking="callPhase === 'thinking'"
             :pop-out="true"
             :width="portraitSize.width"
             :height="portraitSize.height"

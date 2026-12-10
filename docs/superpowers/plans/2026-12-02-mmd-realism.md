@@ -629,3 +629,63 @@ sad → 困る 0.9 + 口角下げ 0.36。
   要等 1.5s 表情才收敛，否则 report 会整体错一格（angry 读到 happy 的值）。
 - `getAnimationState().detailMorphs` 读的是 morphTargetInfluences，
   在 `clearManagedMorphs()` 清零和重写之间读会拿到旧值；等表情稳定后再读。
+
+---
+
+## 十八、第十三轮：P0 收尾三项（2026-12-10）
+
+这一轮不是加新表现，是把三处「写了但没接通」的代码补完 —— 都属于
+"配置面板/文档里有，实际不起作用"的类型。
+
+### 1. `camera_fov` 是死配置
+
+`utils/avatar3d.ts` 的 `resolveModelRender()` 算出了 `cameraFov`（并夹到 10–90），
+但 `CharacterPortrait3D` 从没往下传，`ThreeScene` 的相机硬编码 `35`。
+**后台改 FOV 完全无效**。
+
+修法：`ThreeScene` 新增 `cameraFov` prop，初始化时用它建 `PerspectiveCamera`，
+并 watch 变化只改 `camera.fov` + `updateProjectionMatrix()`（不重建相机）；
+`VRMAvatar` / `MmdAvatar` 透传，`CharacterPortrait3D` 传 `render.cameraFov`。
+
+### 2. 切后台不暂停渲染
+
+`ThreeScene` 没有 pause/resume，也没监听 `visibilitychange`。
+浏览器虽然会节流后台标签页的 rAF，但 Electron 挂件窗口/被遮挡窗口不一定停；
+更关键的是恢复时 `clock.getDelta()` 会返回隐藏期间的时长 ——
+呼吸相位、VMD 动作、摆动惯性会在恢复瞬间猛跳一下。
+
+修法：渲染循环加 `renderPaused` 标志与 `renderFrame` 引用；`pauseRender()` 取消 rAF、
+`resumeRender()` 先 `clock.getDelta()` 丢弃累积时间再重排帧；监听 `visibilitychange`
+自动停/恢复；`defineExpose` 暴露 `pauseRender`/`resumeRender`/`isPaused` 供 Electron 挂件用。
+
+### 3. 思考注视是空壳
+
+`GazeController.setThinking()` 只给 `isThinking` 赋值，**从没被读取** ——
+比死代码更彻底。`MmdAvatar.getGazeMode()` 返回 `'thinking'` 也没人消费。
+
+修法：
+- `GazeMode` 新增 `Thinking`；`determineMode()` 里思考优先级最高（压过输入框/鼠标）；
+- `calcThinkingTarget()` 看向斜右上（+0.55x / +0.42y）并叠两个不同周期正弦缓慢游移；
+- 退出思考时显式切回 `Camera` —— 否则当前模式既不是 Camera 也不是 Saccade，
+  两个分支都不进，会**卡在 Thinking**（单测抓到）；
+- `MmdAvatar` 加 `thinking` 状态：思考时视线目标覆盖鼠标输入，退出回正；
+- `CharacterPortrait3D` 加 `thinking` prop（watch + `onModelLoaded` 补一次）；
+  Chat 页传 `store.loading`，语音弹窗传 `callPhase === 'thinking'`。
+
+### 验收
+
+- `GazeController.spec.ts` 6 条：思考模式真的切换、视线偏上偏侧、退出回正、
+  优先级高于输入框、鼠标不抢、游移随时间变化。
+- 前端全量 **433** 条绿；`type-check` / `lint:ci` / `build` 全绿。
+- headless（不弹窗）真浏览器：
+  - FOV 35 → 70 实际应用到相机（`applied: true`）；
+  - 暂停 600ms 帧计数 **125 → 125**（0 帧），恢复后 600ms → **128**；
+  - 思考时 gaze 从 (0,0) 偏到 **(0.47, 0.28)**（target 0.55/0.32），
+    退出 2.5s 后回落到 (0.08, 0.05)；无 pageerror。
+  截图 `D:/mmmy/3d-verify/p0-{fov-35,fov-70,thinking}.png`，报告 `p0-report.json`。
+
+### 踩坑
+
+- headless 软渲染 + SSAO 只有约 7fps（4.5s 跑 33 帧）。验收「视线回正」不能只等 1.2s，
+  要等 2.5s 并读 `frameCount` 确认渲染循环真的在跑；否则会误判成"退出思考后视线卡住"。
+- 暂停测试放在思考测试**之前**会干扰后续帧调度，验收顺序要先测行为、最后测暂停。

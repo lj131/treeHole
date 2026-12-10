@@ -88,6 +88,14 @@ interface Props {
    * 所以默认 false，由 MmdAvatar 显式打开。
    */
   portraitQuality?: boolean;
+  /**
+   * 相机垂直 FOV（度）。来自角色配置 `model3d.camera_fov`。
+   *
+   * 之前这个配置是死代码：`resolveModelRender` 算出了 `cameraFov`，
+   * 但没往下传，相机硬编码 35 —— 后台改 FOV 完全无效（2026-12-10 修）。
+   * 归一化在 `avatar3d.resolveModelRender` 里做（10–90），这里再兜一次底。
+   */
+  cameraFov?: number;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -107,6 +115,7 @@ const props = withDefaults(defineProps<Props>(), {
   enableCameraBreath: true,
   enableShadowMap: true,
   portraitQuality: false,
+  cameraFov: 35,
 });
 
 /**
@@ -183,8 +192,12 @@ const initScene = () => {
     scene.background = backgroundTexture;
   }
 
-  // 略宽 FOV，全身入画更稳，少裁脚/头顶
-  camera = new THREE.PerspectiveCamera(35, props.width / props.height, 0.1, 100);
+  // FOV 来自角色配置（归一化在 avatar3d 里做过，这里再兜一次底）。
+  // 默认 35 略窄，全身入画稳、少裁脚/头顶；配置改大就是更广的取景。
+  const fov = Number.isFinite(props.cameraFov)
+    ? Math.min(90, Math.max(10, props.cameraFov))
+    : 35;
+  camera = new THREE.PerspectiveCamera(fov, props.width / props.height, 0.1, 100);
   camera.position.set(0, 1.35, 3.8);
   camera.lookAt(0, 0.95, 0);
 
@@ -576,12 +589,29 @@ const frameObject = (
   }
 };
 
+/**
+ * 渲染循环是否暂停。页面隐藏 / 容器不可见时停掉，省 GPU 与电量。
+ *
+ * 注意：浏览器本身在标签页隐藏时会节流 rAF，但 Electron 桌面挂件窗口、
+ * 以及"页面可见但窗口被遮挡"的场景不一定停；更重要的是恢复时
+ * `clock.getDelta()` 会返回隐藏期间的时长 —— 不重置的话呼吸相位、
+ * VMD 动作、摆动惯性都会在恢复瞬间猛跳一下。
+ */
+let renderPaused = false;
+/** 当前渲染帧函数；暂停/恢复复用它，避免重复创建循环 */
+let renderFrame: (() => void) | null = null;
+
 const startRenderLoop = () => {
   // 呼吸用独立的累加时间：clock.getDelta() 每次都会重置，拿不到总时长
   let breathTime = 0;
 
   const render = () => {
     if (!scene || !camera || !renderer || !clock) return;
+    // 暂停时不再排下一帧；恢复由 resumeRender 重新排
+    if (renderPaused) {
+      animationId = null;
+      return;
+    }
 
     const delta = clock.getDelta();
     emit('frame', delta);
@@ -624,7 +654,34 @@ const startRenderLoop = () => {
     animationId = requestAnimationFrame(render);
   };
 
+  renderFrame = render;
   render();
+};
+
+/** 停掉渲染循环（页面隐藏 / 外部调用）。重复调用安全。 */
+const pauseRender = () => {
+  if (renderPaused) return;
+  renderPaused = true;
+  if (animationId !== null) {
+    cancelAnimationFrame(animationId);
+    animationId = null;
+  }
+};
+
+/** 恢复渲染循环。先丢弃隐藏期间累积的时间，避免恢复第一帧 delta 巨大。 */
+const resumeRender = () => {
+  if (!renderPaused) return;
+  renderPaused = false;
+  clock?.getDelta();
+  if (animationId === null && renderFrame) {
+    animationId = requestAnimationFrame(renderFrame);
+  }
+};
+
+const onVisibilityChange = () => {
+  if (typeof document === 'undefined') return;
+  if (document.hidden) pauseRender();
+  else resumeRender();
 };
 
 const updateSize = () => {
@@ -638,6 +695,8 @@ const updateSize = () => {
 };
 
 const dispose = () => {
+  renderPaused = false;
+  renderFrame = null;
   if (animationId !== null) {
     cancelAnimationFrame(animationId);
     animationId = null;
@@ -699,6 +758,10 @@ defineExpose({
   }),
   frameObject,
   updateSize,
+  /** 供容器按需停/恢复渲染（如 Electron 挂件窗口隐藏） */
+  pauseRender,
+  resumeRender,
+  isPaused: () => renderPaused,
   dispose,
 });
 
@@ -706,11 +769,21 @@ watch([() => props.width, () => props.height], () => {
   updateSize();
 });
 
+// 角色配置里的 FOV 可能运行时变化（切换角色 / 后台改配置），
+// 只改 fov 不重建相机，更新投影矩阵即可。
+watch(() => props.cameraFov, (next) => {
+  if (!camera) return;
+  camera.fov = Number.isFinite(next) ? Math.min(90, Math.max(10, next)) : 35;
+  camera.updateProjectionMatrix();
+});
+
 onMounted(() => {
   initScene();
+  document.addEventListener('visibilitychange', onVisibilityChange);
 });
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange);
   dispose();
 });
 </script>
