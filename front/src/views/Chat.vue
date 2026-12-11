@@ -25,6 +25,7 @@
             :enable-gaze-control="true"
             :input-state="inputState"
             :thinking="store.loading"
+            :speaking="speakPhase === 'playing'"
             :pop-out="true"
             :width="140"
             :height="180"
@@ -317,6 +318,7 @@
               :mood="store.mood"
               :enable-call-lip-sync="true"
               :thinking="store.loading"
+              :speaking="speakPhase === 'playing'"
               :pop-out="false"
               :width="100"
               :height="130"
@@ -856,6 +858,12 @@ onUnmounted(() => {
 const send = async () => {
   const msg = input.value.trim()
   if (!msg || store.loading) return
+  // 被叫到名字：先看过来再回应。角色名出现在句子里就触发一次"注意"反应。
+  const name = store.characterName?.trim()
+  if (name && msg.includes(name)) {
+    const portrait = isDesktop.value ? desktopPortrait.value : mobilePortrait.value
+    portrait?.playCue?.('attend')
+  }
   input.value = ''
   await store.send(msg)
 }

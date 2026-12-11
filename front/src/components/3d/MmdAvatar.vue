@@ -119,16 +119,19 @@ import {
 import {
   calibrateSwayChains,
   createSwayInertiaState,
+  DEFAULT_CLEARANCE,
   isSwayChain,
   parseMmdBoneChainFull,
   shortestAngleDelta,
   stepSwayInertia,
+  swayClearanceScale,
   swayInertiaAxes,
   swayInertiaOffset,
   swayRotation,
   type MmdChainSample,
   type MmdSwayCalibration,
   type SwayInertiaState,
+  type SwayObstacle,
 } from '@/utils/mmdSway'
 import {
   ALL_DETAIL_MORPH_NAMES,
@@ -292,6 +295,8 @@ let inputHasContent = false
 let thinking = false
 const THINKING_GAZE_X = 0.55
 const THINKING_GAZE_Y = 0.32
+/** 是否正在说话（TTS 播放）。说话时视线回到对方身上，不飘走。 */
+let speaking = false
 
 /** MMD 专用 idle：姿势池 + 缓动；有 VMD 时降权叠加，没 VMD 时接管全身。 */
 const idlePoseTarget: MmdIdlePose = { ...NEUTRAL_MMD_POSE }
@@ -321,6 +326,8 @@ const CUE_SPECS: Record<AvatarCueKind, {
   smile: { expression: 'happy', weight: 0.8, yaw: 0, pitch: 0, gazeX: 0, gazeY: 0 },
   sigh: { expression: 'relaxed', weight: 0.45, yaw: -0.06, pitch: 0.04, gazeX: -0.08, gazeY: -0.05 },
   nod: { yaw: 0, pitch: 0.13, gazeX: 0, gazeY: 0 },
+  // 被叫名字：头颈回正、视线锁定对方、轻点头 —— 是"听见了"的即时反馈。
+  attend: { yaw: 0, pitch: 0.06, gazeX: 0, gazeY: 0 },
 }
 
 /**
@@ -346,6 +353,46 @@ let headYawPrev: number | null = null
 /** 每帧复用，避免在渲染循环里分配对象。 */
 const _headQuat = new THREE.Quaternion()
 const _headForward = new THREE.Vector3()
+/** 防穿模取世界坐标用的复用向量 */
+const _swayVec = new THREE.Vector3()
+/** 本帧头发链的最小净空缩放（1 = 没被压制），供 headless 验收 */
+let minSwayClearance = 1
+/**
+ * 模型尺度：相对"1.7 身高"的倍数。MMD 模型常见 20 单位高，
+ * 碰撞半径/安全距离都乘这个系数，否则在 20 单位模型上永远触发不了。
+ */
+let modelUnit = 1
+/** 防穿模诊断快照（headless 验收用）：头发链数 / 障碍数 / 链根到最近障碍距离 */
+let swayDebug: {
+  /** 参与防穿模检测的头发链数 */
+  hairChains: number
+  /** 本帧有效障碍数（只有抬起来的手臂才算） */
+  obstacleCount: number
+  /** 头发末梢到最近障碍的距离，-1 = 没有障碍 */
+  minTipDistance: number
+  arms: Array<{ upperY: number; elbowY: number; raised: boolean }>
+} = { hairChains: 0, obstacleCount: 0, minTipDistance: -1, arms: [] }
+
+/** 这条链是不是头发（防穿模只对头发生效，裙摆自然贴身不检测） */
+function isHairFamily(family: string): boolean {
+  return /髮|髪|发|hair/i.test(family)
+}
+
+/**
+ * 摆动碰撞体：手臂/前臂。头发、裙摆最容易穿的就是抬起来的手臂。
+ * 半径按 MMD 常见手臂粗细估（模型单位约 1.7 身高）。
+ */
+/**
+ * 手臂：上臂根（MMD 的 `左腕` 是**上臂**，不是手腕）→ 肘（`左ひじ`）。
+ * 用两点连线的方向判断"抬没抬"，不能用高度 —— A-pose 下 `左腕` 就在肩部，
+ * 手腕高度永远约等于肩高（实测踩过）。
+ */
+const SWAY_ARM_PAIRS: ReadonlyArray<
+  readonly [readonly string[], readonly string[], number]
+> = [
+  [['左腕', 'leftarm'], ['左ひじ', 'leftelbow'], 0.07],
+  [['右腕', 'rightarm'], ['右ひじ', 'rightelbow'], 0.07],
+]
 
 function indexBones(root: THREE.Object3D): void {
   bones.clear()
@@ -512,6 +559,8 @@ function disposeModel(): void {
   motionBones.clear()
   previousMotionUrl = ''
   motionLoadToken += 1
+  modelUnit = 1
+  minSwayClearance = 1
   if (!currentRoot || !scene) return
   scene.remove(currentRoot)
   currentRoot.traverse((obj) => {
@@ -811,6 +860,11 @@ async function loadModel(url: string): Promise<void> {
 
     currentRoot = root
     currentModelUrl = url
+    // 模型尺度：MMD 常见 20 单位身高，也有 1.7 的。碰撞半径/安全距离
+    // 必须按身高缩放，写死 0.4 在 20 单位模型上等于永不触发（实测踩过）。
+    const bounds = new THREE.Box3().setFromObject(root)
+    const height = bounds.getSize(new THREE.Vector3()).y
+    modelUnit = Number.isFinite(height) && height > 0 ? height / 1.7 : 1
     indexMorphs(root)
     // 别名必须在 morph 索引之后重建：不同模型的元音命名差异很大，
     // 神里绫华是假名，改造模型可能是 a/i/u/e/o，绝不能写死一套。
@@ -881,6 +935,10 @@ function playCue(kind: AvatarCueKind): void {
   cueTargetWeight = spec.weight ?? 0
   // 叹气 cue 不该只是肩膀动一下：直接带出一口深呼吸。
   if (kind === 'sigh') breathState = triggerDeepBreath(breathState, 1)
+  // 被叫名字：把视线从扫视/别处拉回对方（cue 包络结束后自然恢复）。
+  if (kind === 'attend' && !thinking) {
+    gazeState = setGazeTarget(gazeState, 0, 0)
+  }
 }
 
 function clearCue(): void {
@@ -1115,6 +1173,8 @@ function applyAnimations(delta: number): void {
  */
 function applySecondaryMotion(weight: number, delta: number): void {
   if (weight <= 0.001 || swayChains.size === 0) return
+  minSwayClearance = 1
+  swayDebug = { hairChains: 0, obstacleCount: 0, minTipDistance: -1, arms: [] }
 
   // 头部世界朝向的横摆角速度 → 惯性滞后。放在这里是因为头/颈的偏移
   // 已经在 applyAnimations 里加过了；再取世界四元数才是这一帧的真实朝向。
@@ -1130,16 +1190,100 @@ function applySecondaryMotion(weight: number, delta: number): void {
     headYawPrev = yaw
   }
 
+  // 防穿模：先取手臂位置当障碍。手臂抬起/贴身时，靠近它的链要收摆幅，
+  // 否则头发会扫进手臂里。用链根算净空（根位置稳定、成本低）。
+  // 只在**手臂抬起**时才把手臂当障碍。
+  //
+  // 自然下垂时侧发本来就贴着肩膀/手臂（模型就是这么建的），这时候把摆幅
+  // 压下去只会让头发变僵 —— 实测能压到 35%。真正会穿模的是抬手/挥手，
+  // 所以用「手腕高度接近肩部」判断手臂是否抬起，没抬就不参与检测。
+  const obstacles: SwayObstacle[] = []
+  for (const [upperNames, elbowNames, radius] of SWAY_ARM_PAIRS) {
+    const upper = getBone([...upperNames])
+    const elbow = getBone([...elbowNames])
+    if (!upper || !elbow) continue
+    upper.updateWorldMatrix(true, false)
+    elbow.updateWorldMatrix(true, false)
+    upper.getWorldPosition(_swayVec)
+    const ux = _swayVec.x
+    const uy = _swayVec.y
+    const uz = _swayVec.z
+    elbow.getWorldPosition(_swayVec)
+    const ex = _swayVec.x
+    const ey = _swayVec.y
+    const ez = _swayVec.z
+
+    // 上臂方向：A-pose 向下（y 分量明显为负）；抬起时接近水平或向上。
+    // 阈值 -0.2 是"基本还垂着"，避免手臂刚动一点就误判成抬起。
+    const armLength = Math.hypot(ex - ux, ey - uy, ez - uz)
+    if (armLength < 1e-6) continue
+    const raised = (ey - uy) > -0.2 * armLength
+    swayDebug.arms.push({
+      upperY: Number(uy.toFixed(2)),
+      elbowY: Number(ey.toFixed(2)),
+      raised,
+    })
+    if (!raised) continue
+
+    // 障碍放在肘部（真正会扫进头发的位置），半径按模型尺度缩放。
+    obstacles.push({
+      position: { x: ex, y: ey, z: ez },
+      radius: radius * modelUnit,
+    })
+  }
+  // 安全距离也按模型尺度缩放：0.4 是"1.7 身高"下的经验值。
+  const clearanceOptions = {
+    safeDistance: DEFAULT_CLEARANCE.safeDistance * modelUnit,
+    minScale: DEFAULT_CLEARANCE.minScale,
+  }
+
   for (const entry of swayChains.values()) {
     const { bones, depths, calibration } = entry
     const inertiaAxes = swayInertiaAxes(calibration)
+    // 链根到最近手臂的净空 → 摆幅缩放（0.25~1）。手臂远时恒为 1，零成本。
+    //
+    // 只对**头发**做：裙摆在腿两侧、手臂自然下垂时本来就挨得近，
+    // 如果也检测，裙摆会被一直压在最小摆幅，反而显得僵硬。
+    // 头发从头顶垂下，只有手臂抬起来时才可能穿进去 —— 这才是要防的。
+    let clearance = 1
+    const rootBone = bones[0]
+    if (rootBone && obstacles.length > 0 && isHairFamily(calibration.family)) {
+      rootBone.updateWorldMatrix(true, false)
+      rootBone.getWorldPosition(_swayVec)
+      // 用**末梢估算位置**判断，而不是链根：侧发的根在头部两侧、离手臂本来就近，
+      // 拿根判断会把所有侧发都压死；真正会穿的是摆幅最大的发梢。
+      // 末梢 ≈ 根 + 根→梢方向 × 链长（加载时算好的静态量，摆动只让它更近）。
+      const dir = calibration.direction
+      const len = calibration.length
+      const tipPos = {
+        x: _swayVec.x + dir.x * len,
+        y: _swayVec.y + dir.y * len,
+        z: _swayVec.z + dir.z * len,
+      }
+      clearance = swayClearanceScale(tipPos, obstacles, clearanceOptions)
+      if (clearance < minSwayClearance) minSwayClearance = clearance
+      swayDebug.hairChains += 1
+      swayDebug.obstacleCount = obstacles.length
+      for (const obstacle of obstacles) {
+        const dx = tipPos.x - obstacle.position.x
+        const dy = tipPos.y - obstacle.position.y
+        const dz = tipPos.z - obstacle.position.z
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        if (swayDebug.minTipDistance < 0 || d < swayDebug.minTipDistance) {
+          swayDebug.minTipDistance = Number(d.toFixed(3))
+        }
+      }
+    }
+    const chainWeight = weight * clearance
+    if (chainWeight <= 0.001) continue
+
     for (let i = 0; i < bones.length; i++) {
       const bone = bones[i]!
       const depth = depths[i] ?? 0
       // 摆动轴由链的根→梢方向定：竖直链前后摆，横向链上下摆，避免绕自身轴拧。
-      const sway = swayRotation(calibration, depth, clockElapsed, weight)
+      const sway = swayRotation(calibration, depth, clockElapsed, chainWeight)
       // 惯性走"另一半"轴：转头时头发左右甩，和呼吸式摆动叠加。
-      const inertia = swayInertiaOffset(swayInertia, depth, calibration.maxDepth) * weight
+      const inertia = swayInertiaOffset(swayInertia, depth, calibration.maxDepth) * chainWeight
       const x = sway.x + inertia * inertiaAxes.x
       const z = sway.z + inertia * inertiaAxes.z
       if (Math.abs(x) < 1e-4 && Math.abs(z) < 1e-4) continue
@@ -1266,6 +1410,9 @@ defineExpose({
   /** 真浏览器验收用：看动作是否真的在播、嘴型和 cue 当前落到哪一档。 */
   getAnimationState: () => ({
     frameCount,
+    /** 头发链本帧最小净空缩放：1 = 没被手臂压制，越小说明手臂越近 */
+    swayClearance: Number(minSwayClearance.toFixed(3)),
+    swayDebug,
     motion: activeMotionUrl,
     hasMotion: !!activeAction,
     idleWeight: activeAction ? IDLE_WEIGHT_WITH_MOTION : 1,
@@ -1341,8 +1488,17 @@ defineExpose({
     // 进入思考看右上，退出回正（平滑由 stepGaze 负责）
     gazeState = setGazeTarget(gazeState, thinking ? THINKING_GAZE_X : 0, thinking ? THINKING_GAZE_Y : 0)
   },
+  /** 说话期间：视线回到对方身上（覆盖残留的 gaze-away / 鼠标偏移） */
+  setSpeaking: (value: boolean) => {
+    speaking = value
+    // 思考中不抢视线；说话时把目标拉回正前方（看对方）。
+    if (value && !thinking) {
+      gazeState = setGazeTarget(gazeState, 0, 0)
+    }
+  },
   getGazeMode: () => {
     if (thinking) return 'thinking'
+    if (speaking) return 'speaking'
     if (inputFocused) return inputHasContent ? 'typing' : 'thinking'
     return gazeState.targetX || gazeState.targetY ? 'mouse' : 'idle'
   },

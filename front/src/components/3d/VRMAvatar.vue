@@ -406,6 +406,7 @@ const CUE_SPECS: Record<AvatarCueKind, CueSpec> = {
   smile: { expression: { name: 'happy', weight: 0.8 }, yaw: 0, pitch: 0, gazeX: 0, gazeY: 0 },
   sigh: { expression: { name: 'relaxed', weight: 0.45 }, yaw: -0.06, pitch: 0.04, gazeX: -0.08, gazeY: -0.05 },
   nod: { yaw: 0, pitch: 0.13, gazeX: 0, gazeY: 0 },
+  attend: { yaw: 0, pitch: 0.06, gazeX: 0, gazeY: 0 },
 };
 
 interface ActiveCue { kind: AvatarCueKind; startedAt: number }
@@ -425,6 +426,8 @@ function playCue(kind: AvatarCueKind): void {
   cueExpression = spec.expression ?? null;
   if (gazeInitialized) {
     gazeController.setCueOffset(new THREE.Vector3(spec.gazeX, spec.gazeY, 0));
+    // 被叫名字：先强行把视线拉回对方，不只是在偏移量上叠一下。
+    if (kind === 'attend') gazeController.triggerAttention();
   }
 }
 
@@ -1341,6 +1344,14 @@ defineExpose({
   /** AI 生成回复期间：视线离开用户、看向斜上方（思考感） */
   setThinking: (thinking: boolean) => {
     gazeController.setThinking(thinking);
+  },
+  /** 说话期间：视线固定看着对方，不随机扫视 */
+  setSpeaking: (speaking: boolean) => {
+    gazeController.setSpeaking(speaking);
+  },
+  /** 被叫到名字：视线立刻回到对方 */
+  triggerAttention: () => {
+    gazeController.triggerAttention();
   },
   getGazeMode: () => gazeController.getCurrentMode(),
   dispose: () => {

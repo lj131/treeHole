@@ -78,6 +78,9 @@ export class GazeController {
   private hasMouseInput = false
   private inputFocused = false
   private isThinking = false
+  private isSpeaking = false
+  /** "注意"反应剩余时间（秒）；>0 时强制看相机 */
+  private attentionTimer = 0
 
   /** 动作提示临时注视偏移（世界单位）；null = 不覆盖正常注视 */
   private cueOffset: THREE.Vector3 | null = null
@@ -128,6 +131,26 @@ export class GazeController {
     this.isThinking = thinking
   }
 
+  /**
+   * 设置"正在说话"。
+   *
+   * 说话时人会把注意力放回对方身上，不会边说边漫无目的地扫视 ——
+   * 所以压过 Saccade/Camera 交替，固定注视相机；但**不压思考**
+   * （思考是生成回复前，说话是回复中，两者不重叠）。
+   */
+  setSpeaking(speaking: boolean): void {
+    this.isSpeaking = speaking
+  }
+
+  /**
+   * 被叫到名字：立刻把视线拉回对方，持续 1.2 秒。
+   * 真人听到自己名字会先看过去，再开始回应 —— 这一下"注意"很关键。
+   */
+  triggerAttention(seconds = 1.2): void {
+    this.attentionTimer = Math.max(this.attentionTimer, seconds)
+    this.transitionTo(GazeMode.Camera)
+  }
+
   /** 动作提示：在算出的注视目标上叠一个临时偏移；传 null 恢复 */
   setCueOffset(offset: THREE.Vector3 | null): void {
     this.cueOffset = offset ? offset.clone() : null
@@ -169,6 +192,13 @@ export class GazeController {
   private determineMode(delta: number): void {
     this.modeTimer -= delta
     this.peekCooldown -= delta
+    if (this.attentionTimer > 0) this.attentionTimer = Math.max(0, this.attentionTimer - delta)
+
+    // 被叫名字的"注意"反应优先级最高：先看过去，再回到正常模式。
+    if (this.attentionTimer > 0) {
+      this.transitionTo(GazeMode.Camera)
+      return
+    }
 
     // 优先级: Thinking > Input > Mouse > (Saccade/Camera 交替)
     // 思考是"对外界刺激暂时不响应"，所以压过输入框聚焦和鼠标。
@@ -189,6 +219,13 @@ export class GazeController {
       this.transitionTo(GazeMode.Camera)
       this.modeTimer =
         this.saccadeIntervalMin + Math.random() * (this.saccadeIntervalMax - this.saccadeIntervalMin)
+      return
+    }
+
+    // 说话时看着对方：固定 Camera，不随机扫视。
+    // 放在 inputFocused 之前 —— 一边说话一边盯着输入框不自然。
+    if (this.isSpeaking) {
+      this.transitionTo(GazeMode.Camera)
       return
     }
 

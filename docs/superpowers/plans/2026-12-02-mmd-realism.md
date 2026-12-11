@@ -689,3 +689,55 @@ sad → 困る 0.9 + 口角下げ 0.36。
 - headless 软渲染 + SSAO 只有约 7fps（4.5s 跑 33 帧）。验收「视线回正」不能只等 1.2s，
   要等 2.5s 并读 `frameCount` 确认渲染循环真的在跑；否则会误判成"退出思考后视线卡住"。
 - 暂停测试放在思考测试**之前**会干扰后续帧调度，验收顺序要先测行为、最后测暂停。
+
+---
+
+## 十九、第十四轮：P1 表现力深化（2026-12-11）
+
+### 1. 头发/裙摆防穿模
+
+摆幅本来就压得保守，但手臂抬起/挥手时头发仍可能扫进手臂。
+
+做法：`mmdSway.ts` 新增 `swayClearanceScale(chainTip, obstacles, options)` ——
+按链**末梢**到障碍（肘部）的距离平滑衰减摆幅，贴到表面时保留 `minScale`
+（0.25，避免突然僵住）。
+
+三个关键判断（都踩过坑）：
+
+- **只对头发做，裙摆不检测**：裙摆在腿两侧、手臂自然下垂时本来就挨得近，
+  也检测的话裙摆会被一直压在最小摆幅，反而僵硬。
+- **用末梢不用链根**：侧发的根在头部两侧、离手臂本来就近，拿根判断会把
+  所有侧发压死（实测 idle 摆幅被压到 35%）。
+- **只在手臂抬起时检测**：判断用**上臂方向**（`左腕`→`左ひじ`），
+  不能用高度 —— MMD 的 `左腕` 是**上臂**（根在肩），A-pose 下腕高≈肩高，
+  用高度判断永远算"抬起"（实测 obstacleCount 恒为 2）。
+- **碰撞参数按模型尺度缩放**：神里绫华身高 **20 单位**（不是 1.7），
+  半径/安全距离写死 0.4 等于永不触发。加载时算包围盒高度得 `modelUnit`，
+  所有距离乘它。
+
+验收（headless）：正常姿态 `raised:false`、障碍 0、`swayClearance: 1`（不误伤）；
+把肘移到头部后 `raised:true`、障碍 1、**clearance 0.309**（触发衰减）。
+
+### 2. 语义化注意力
+
+- **说话看对方**：`GazeController.setSpeaking()` —— 说话时固定 `Camera`、
+  不随机扫视，优先级高于输入框聚焦（边说边盯输入框不自然），低于思考。
+  MMD 侧说话时把视线目标拉回正前方。Chat 传 `speakPhase === 'playing'`，
+  语音弹窗传 `callPhase === 'speaking'`。
+- **被叫名字先看过来**：新增 `AvatarCueKind = 'attend'`（头颈回正 + 轻点头 +
+  视线锁定对方）；VRM 额外 `triggerAttention()` 强制看相机 1.2 秒（优先级最高，
+  计时结束自动恢复）。Chat 发送消息时若包含角色名就触发一次。
+
+### 验收
+
+- 单测：`mmdSway.spec.ts` 新增 6 条防穿模 + `GazeController.spec.ts` 新增 5 条
+  说话/注意；前端全量 **444** 条绿；`type-check` / `lint:ci` / `build` 全绿。
+- headless：`gaze idle → speaking → idle`；`attend` cue 正常；无 pageerror。
+  报告 `D:/mmmy/3d-verify/p1-report.json`。
+
+### 踩坑
+
+- `minSwayClearance` 诊断快照要每帧在 `applySecondaryMotion` 开头重置，
+  否则读到的是历史最小值。
+- 验收想"抬臂"不能改 `rotation.z`（MMD 骨骼绕自身轴扭转），
+  直接改 `左ひじ` 的 local position 更可靠。

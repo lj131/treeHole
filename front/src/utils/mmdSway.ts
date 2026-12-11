@@ -399,6 +399,61 @@ export function swayInertiaAxes(calibration: MmdSwayCalibration): { x: number; z
 }
 
 // ============================================================
+// 防穿模：靠近手臂/身体时收摆幅
+//
+// 摆幅本来就压得很保守（头发 0.03 rad），但手臂抬起/贴身时仍可能
+// 让头发或裙摆扫进手臂里。真正的逐骨碰撞检测成本高、还容易抖；
+// 这里用「链根到障碍骨骼的距离」做平滑衰减 —— 手臂离得近就少摆，
+// 离开再恢复，过渡是连续的，不会突然卡住。
+// ============================================================
+
+export interface SwayObstacle {
+  position: Vec3Like
+  /** 障碍半径（手臂约 0.05、身体约 0.12）；距离从球面算起 */
+  radius: number
+}
+
+export interface ClearanceOptions {
+  /** 超过这个距离完全不受影响（世界单位） */
+  safeDistance: number
+  /** 贴到障碍表面时保留的最小摆幅比例（0 会让头发突然僵住，给 0.25） */
+  minScale: number
+}
+
+export const DEFAULT_CLEARANCE: ClearanceOptions = {
+  safeDistance: 0.4,
+  minScale: 0.25,
+}
+
+/**
+ * 链根到最近障碍的"净空" → 摆幅缩放（0..1）。
+ *
+ * 用链根而不是末节：根的位置每帧稳定、不需要遍历整条链，
+ * 而且"手臂靠近头发根部"本来就是穿模的前兆。
+ * 距离按球面算（减去障碍半径），避免粗手臂一靠近就完全锁死。
+ */
+export function swayClearanceScale(
+  chainRoot: Vec3Like,
+  obstacles: readonly SwayObstacle[],
+  options: ClearanceOptions = DEFAULT_CLEARANCE,
+): number {
+  if (!obstacles.length) return 1
+  let nearest = Infinity
+  for (const obstacle of obstacles) {
+    const surface = distance(chainRoot, obstacle.position) - Math.max(0, obstacle.radius)
+    if (surface < nearest) nearest = surface
+  }
+  if (!Number.isFinite(nearest)) return 1
+  if (nearest >= options.safeDistance) return 1
+
+  // 表面之外线性衰减；已经进到球里就只保留 minScale。
+  // 不用 smoothstep：这里的变化范围很窄（0~0.4），线性已经足够顺，
+  // 反而不会在边界处出现"快到位时突然变慢"的顿挫。
+  const t = clamp(nearest / Math.max(0.001, options.safeDistance), 0, 1)
+  return clamp(options.minScale + (1 - options.minScale) * t, options.minScale, 1)
+}
+
+// ============================================================
 // 旧接口保留：外部仍可能引用按链名 hash 的简易参数。
 // 新代码不要再用它 —— 它不知道模型的真实几何。
 // ============================================================

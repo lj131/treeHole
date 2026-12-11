@@ -252,6 +252,8 @@ dist-electron/                 # 构建后的 Electron 代码
 - **人像画质档位（2026-12-04，`utils/mmdVisualQuality.ts`）**：`antialias:true` 走 composer 时无效（离屏 buffer 默认 `multisampling:0`），要显式给 `EffectComposer` 传 `multisampling`。按 WebGL2/设备/画布大小选 high/medium/low/minimal；高档加 `NormalPass` + SSAO（半径 0.045、强度 0.4、中性冷灰，暖褐会脏脸），透明模式 minimal。`ThreeScene` 的 `portraitQuality` 仅 MMD 开（VRM MToon 挂 SSAO 会脏）。`getQualityInfo()` 供 headless 验收。**脸部特写别改 camera.position** —— 镜头呼吸每帧从 `cameraBasePosition` 重算会覆盖，要从截图裁剪。
 - **表情微细节（`utils/mmdExpressionDetail.ts`）**：主表情 morph 大多只改眼睛，真实差别在眉毛/眼角。按主导表情补细节（`expressionDetailMorphs(weights, asym, availableMorphs)`）：有 `上左/上右` 就分别写、没有退回共用，完全没有就跳过。`ALL_DETAIL_MORPH_NAMES` 必须并入 `MANAGED_MORPH_KEYS` 否则 VMD 抢通道。左右眉用 `phase: clockElapsed*0.27, amount: 0.14` 做缓慢不对称。**验收设表情后等 1.5s**（smoothTowards + 软渲染低帧率，500ms 会读到上一帧快照）。
 - **相机 FOV / 暂停 / 思考注视（2026-12-10）**：`ThreeScene.cameraFov` 必须由 `CharacterPortrait3D` 传 `render.cameraFov`，否则后台配置无效（之前就是死配置）。`pauseRender`/`resumeRender` 配套 `visibilitychange`；恢复时先 `clock.getDelta()` 丢弃隐藏期间的累积时间。`GazeController.setThinking()` 以前只赋值不读，现在有 `GazeMode.Thinking`；**退出思考要显式切回 Camera**，否则卡在 Thinking。headless 软渲染约 7fps，验视线回正要等 2.5s 并读 `getAnimationState().frameCount`。
+- **摆动防穿模（`utils/mmdSway.ts` `swayClearanceScale`）**：只对头发、用末梢、只在抬臂时检测；`左腕` 是**上臂**（A-pose 下腕高≈肩高，别用高度判抬臂）；半径/安全距离乘 `modelUnit`（神里绫华 20 单位身高）。诊断字段 `getAnimationState().swayClearance` / `swayDebug`。
+- **语义化注意力**：`setSpeaking`（说话固定看相机）/ `attend` cue + `triggerAttention`（被叫名字先看过来）。Chat 传 `speakPhase==='playing'`，消息含角色名触发 attend。
 - **手臂基准姿态**：真实 MMD 模型多为 T-pose 导入，`MMD_ARM_REST_Z` / `MMD_ELBOW_REST_Z`
   只在无 VMD 时把双臂压成 A-pose；有 VMD 时手臂完全交给动作，别叠加基准角。
 - **表情层**：`utils/mmdAvatarAnimation.ts` 是纯计算层，`MmdAvatar.vue` 每帧先

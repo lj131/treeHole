@@ -10,6 +10,8 @@ import {
   stepSwayInertia,
   swayAngle,
   swayInertiaAxes,
+  swayClearanceScale,
+  DEFAULT_CLEARANCE,
   swayInertiaOffset,
   swayRotation,
   swayOptionsForChain,
@@ -275,5 +277,51 @@ describe('swayInertiaAxes', () => {
     )
     expect(swayInertiaAxes(vertical).z).toBeGreaterThan(swayInertiaAxes(vertical).x)
     expect(swayInertiaAxes(horizontal).x).toBeGreaterThan(swayInertiaAxes(horizontal).z)
+  })
+})
+
+describe('swayClearanceScale — 防穿模', () => {
+  const obstacle = (x: number, y: number, z: number, radius = 0.05) => ({
+    position: { x, y, z },
+    radius,
+  })
+
+  it('没有障碍时满摆幅', () => {
+    expect(swayClearanceScale({ x: 0, y: 1, z: 0 }, [])).toBe(1)
+  })
+
+  it('远离手臂时满摆幅，靠近时线性衰减', () => {
+    const far = swayClearanceScale({ x: 0, y: 1, z: 0 }, [obstacle(0, 1, 2)])
+    const mid = swayClearanceScale({ x: 0, y: 1, z: 0 }, [obstacle(0, 1, 0.25)])
+    expect(far).toBe(1)
+    expect(mid).toBeGreaterThan(DEFAULT_CLEARANCE.minScale)
+    expect(mid).toBeLessThan(1)
+  })
+
+  it('贴到手臂表面时保留最小摆幅，不会突然僵住', () => {
+    const scale = swayClearanceScale({ x: 0, y: 1, z: 0 }, [obstacle(0, 1, 0.05)])
+    expect(scale).toBeCloseTo(DEFAULT_CLEARANCE.minScale, 5)
+  })
+
+  it('障碍半径从球面算起：粗手臂不会一靠近就锁死', () => {
+    const thin = swayClearanceScale({ x: 0, y: 1, z: 0 }, [obstacle(0, 1, 0.3, 0.02)])
+    const thick = swayClearanceScale({ x: 0, y: 1, z: 0 }, [obstacle(0, 1, 0.3, 0.2)])
+    expect(thick).toBeLessThan(thin)
+  })
+
+  it('多个障碍取最近的（最危险的那个）', () => {
+    const scale = swayClearanceScale(
+      { x: 0, y: 1, z: 0 },
+      [obstacle(0, 1, 2), obstacle(0, 1, 0.1)],
+    )
+    expect(scale).toBeLessThan(0.5)
+  })
+
+  it('结果始终夹在 minScale..1，不会出现负摆幅或放大', () => {
+    for (const z of [-3, -0.5, 0, 0.05, 0.2, 1, 5]) {
+      const scale = swayClearanceScale({ x: 0, y: 1, z: 0 }, [obstacle(0, 1, z)])
+      expect(scale).toBeGreaterThanOrEqual(DEFAULT_CLEARANCE.minScale)
+      expect(scale).toBeLessThanOrEqual(1)
+    }
   })
 })

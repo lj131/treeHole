@@ -86,3 +86,57 @@ describe('GazeController — 思考注视', () => {
     expect(first.distanceTo(later)).toBeGreaterThan(0.001)
   })
 })
+
+describe('GazeController — 说话看对方 / 被叫名字', () => {
+  it('说话时固定注视相机，不随机扫视', () => {
+    const ctrl = makeController()
+    ctrl.setSpeaking(true)
+    // 跑 8 秒（远超扫视间隔），应始终保持 Camera
+    for (let i = 0; i < 480; i++) {
+      ctrl.update(1 / 60)
+      expect(ctrl.getCurrentMode()).toBe(GazeMode.Camera)
+    }
+  })
+
+  it('说话压过输入框聚焦（边说边盯输入框不自然）', () => {
+    const ctrl = makeController()
+    ctrl.updateInputState(true, true)
+    ctrl.update(0.016)
+    expect(ctrl.getCurrentMode()).toBe(GazeMode.Input)
+
+    ctrl.setSpeaking(true)
+    ctrl.update(0.016)
+    expect(ctrl.getCurrentMode()).toBe(GazeMode.Camera)
+  })
+
+  it('思考优先于说话（生成回复时不会边说边想）', () => {
+    const ctrl = makeController()
+    ctrl.setSpeaking(true)
+    ctrl.setThinking(true)
+    ctrl.update(0.016)
+    expect(ctrl.getCurrentMode()).toBe(GazeMode.Thinking)
+  })
+
+  it('被叫名字后 1.2 秒内强制看相机', () => {
+    const ctrl = makeController()
+    ctrl.updateMousePosition(0.95, 0.05)
+    ctrl.update(0.016)
+    expect(ctrl.getCurrentMode()).toBe(GazeMode.Mouse)
+
+    ctrl.triggerAttention()
+    for (let i = 0; i < 60; i++) {
+      ctrl.update(1 / 60)
+      expect(ctrl.getCurrentMode()).toBe(GazeMode.Camera)
+    }
+  })
+
+  it('注意反应结束后回到正常模式（不会卡住）', () => {
+    const ctrl = makeController()
+    ctrl.triggerAttention(0.2)
+    for (let i = 0; i < 12; i++) ctrl.update(1 / 60)
+    expect(ctrl.getCurrentMode()).toBe(GazeMode.Camera)
+    // 0.2 秒后计时清零，进入正常 Camera/Saccade 交替（仍是 Camera 起步即可）
+    for (let i = 0; i < 30; i++) ctrl.update(1 / 60)
+    expect([GazeMode.Camera, GazeMode.Saccade]).toContain(ctrl.getCurrentMode())
+  })
+})

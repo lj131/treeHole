@@ -44,6 +44,7 @@
             :enable-call-lip-sync="true"
             :enable-gaze-control="true"
             :thinking="callPhase === 'thinking'"
+            :speaking="callPhase === 'speaking'"
             :pop-out="true"
             :width="portraitSize.width"
             :height="portraitSize.height"

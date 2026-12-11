@@ -140,6 +140,11 @@ interface Props {
    * 思考时视线离开用户看向斜上方，比"边想边盯着你"更像真人。
    */
   thinking?: boolean
+  /**
+   * 角色是否在"说话"（TTS 播放中）。
+   * 说话时视线固定看着对方，不随机扫视 —— 真人说话会把注意力放回听者身上。
+   */
+  speaking?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -161,6 +166,7 @@ const props = withDefaults(defineProps<Props>(), {
   popOut: true,
   framing: 'full',
   thinking: false,
+  speaking: false,
 })
 
 const emit = defineEmits<{
@@ -178,6 +184,7 @@ interface AvatarHandle {
   clearGazeMouse?: () => void
   updateInputState?: (focused: boolean, hasContent: boolean) => void
   setThinking?: (thinking: boolean) => void
+  setSpeaking?: (speaking: boolean) => void
   getAnimationState?: () => {
     motion: string
     hasMotion: boolean
@@ -288,6 +295,12 @@ watch(() => props.thinking, (value) => {
   avatarRef.value?.setThinking?.(value)
 }, { immediate: true })
 
+// 说话时看对方：TTS 播放期间视线固定，不随机扫视。
+watch(() => props.speaking, (value) => {
+  if (!use3d.value) return
+  avatarRef.value?.setSpeaking?.(value)
+}, { immediate: true })
+
 function resetModelUrl() {
   const fmt = props.modelConfig?.format?.toLowerCase()
   activeIsMmd.value = render.value.isFallback === false && (fmt === 'pmx' || fmt === 'pmd')
@@ -309,6 +322,7 @@ function onModelLoaded() {
   // 组件挂载时 thinking 可能已经是 true（watch immediate 早于 ref 就绪），
   // 模型加载完成后补一次，确保思考状态不丢。
   avatarRef.value?.setThinking?.(props.thinking)
+  avatarRef.value?.setSpeaking?.(props.speaking)
 }
 
 let unsubLipSync: (() => void) | null = null

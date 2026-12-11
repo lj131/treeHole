@@ -12,6 +12,11 @@ export type AvatarCueKind =
   | 'smile'
   | 'sigh'
   | 'nod'
+  /**
+   * 被叫到名字时的"注意"反应：视线快速回到对方、轻微点头。
+   * 不是括号动作词，由聊天页在消息包含角色名时主动触发。
+   */
+  | 'attend'
 
 export interface AvatarCue {
   kind: AvatarCueKind
